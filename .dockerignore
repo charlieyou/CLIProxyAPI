@@ -23,6 +23,8 @@ config.yaml
 
 # Development/editor
 bin
+cli-proxy-api
+.amp
 .vscode
 .claude
 .codex
