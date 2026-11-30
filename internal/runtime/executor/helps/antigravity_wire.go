@@ -242,6 +242,7 @@ func loadAntigravitySessionStore(path string) {
 
 	cutoff := antigravityConvNow().Add(-antigravityConversationTTL).Unix()
 	items := make([]loadedItem, 0, len(snap.Entries))
+	hashedLegacy := false
 	for k, c := range snap.Entries {
 		if k == "" || c.TrajectoryID == "" || c.CascadeID == "" || c.UpdatedAt < cutoff {
 			continue
@@ -249,6 +250,13 @@ func loadAntigravitySessionStore(path string) {
 		// Self-heal any legacy persisted entry whose session_id predated the
 		// FNV64a(cascade_id) invariant enforced by agy.
 		c.SessionID = AntigravityHashSessionID(c.CascadeID)
+		// Hash legacy raw-text fingerprints so they still match new requests.
+		// The file is rewritten below whenever it held legacy or expired
+		// entries, so it stops holding prompt text.
+		if c.RootFingerprint != "" && !isHashedAntigravityRootFingerprint(c.RootFingerprint) {
+			c.RootFingerprint = hashAntigravityRootFingerprint(c.RootFingerprint)
+			hashedLegacy = true
+		}
 		c.Turn1Failed = false
 		items = append(items, loadedItem{key: k, conv: c})
 	}
@@ -275,6 +283,9 @@ func loadAntigravitySessionStore(path string) {
 		antigravityConvByTraj[item.conv.TrajectoryID] = node
 	}
 	evictAntigravityConvLocked()
+	if hashedLegacy || len(items) < len(snap.Entries) {
+		scheduleAntigravityConvPersistLocked()
+	}
 }
 
 func scheduleAntigravityConvPersistLocked() {
@@ -454,6 +465,7 @@ func ResolveAntigravityConversation(
 	explicitSessionID = strings.TrimSpace(explicitSessionID)
 	derivedSessionID = strings.TrimSpace(derivedSessionID)
 	rootFingerprint = strings.TrimSpace(rootFingerprint)
+	rootHash := hashAntigravityRootFingerprint(rootFingerprint)
 
 	hasExplicit := explicitSessionID != ""
 	normalizedExplicit := ""
@@ -504,7 +516,7 @@ func ResolveAntigravityConversation(
 	// Reuse an existing conversation on Turn 2+, or on a Turn-1 retry when
 	// the opening prompt matches (either under an explicit session or after a
 	// retryable Turn-1 failure, avoiding duplicate trajectories on 429/503 retries).
-	if hasExisting && (!isFirstTurn || (existing.conv.RootFingerprint == rootFingerprint && (hasExplicit || existing.conv.Turn1Failed))) {
+	if hasExisting && (!isFirstTurn || (existing.conv.RootFingerprint == rootHash && (hasExplicit || existing.conv.Turn1Failed))) {
 		existing.conv.Turn1Failed = false
 		existing.conv.SessionID = AntigravityHashSessionID(existing.conv.CascadeID)
 		existing.conv.UpdatedAt = nowUnix
@@ -536,7 +548,7 @@ func ResolveAntigravityConversation(
 			CascadeID:          cascadeID,
 			TrajectoryID:       trajectoryID,
 			SessionID:          sessionID,
-			RootFingerprint:    rootFingerprint,
+			RootFingerprint:    rootHash,
 			CreatedAt:          localNow,
 			UserTurnTimestamps: []time.Time{localNow},
 			UpdatedAt:          nowUnix,
@@ -779,6 +791,26 @@ func AntigravityRootFingerprint(payload []byte) string {
 		})
 	}
 	return sb.String()
+}
+
+// hashAntigravityRootFingerprint is the form of a root fingerprint that
+// conversations store, so the persisted session store never holds prompt text.
+func hashAntigravityRootFingerprint(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// isHashedAntigravityRootFingerprint reports whether fp already has the
+// hashAntigravityRootFingerprint format; older session stores held raw prompt text.
+func isHashedAntigravityRootFingerprint(fp string) bool {
+	if len(fp) != 2*sha256.Size {
+		return false
+	}
+	_, err := hex.DecodeString(fp)
+	return err == nil
 }
 
 // --- Per-credential account state & Mendel AICode prediction routing ---

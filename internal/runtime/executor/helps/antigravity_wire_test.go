@@ -256,6 +256,53 @@ func TestAntigravityRootFingerprintStableForMultimodalTurn1(t *testing.T) {
 	}
 }
 
+func TestAntigravitySessionStoreHoldsNoPromptText(t *testing.T) {
+	ResetAntigravityWireStateForTest()
+	t.Cleanup(ResetAntigravityWireStateForTest)
+
+	// Older stores held the trimmed raw first-turn text as the fingerprint.
+	const legacyPrompt = "summarize this pasted contract document"
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	SetAntigravityWireNowFuncForTest(func() time.Time { return now })
+	legacy := fmt.Sprintf(`{"entries":{"auth-legacy|explicit:42":{"cascade_id":"c-legacy","trajectory_id":"t-legacy","session_id":"1","root_fingerprint":%q,"created_at":"2026-11-30T11:00:00Z","updated_at":%d}}}`, legacyPrompt, now.Unix())
+	path := filepath.Join(dir, antigravitySessionStateFilename)
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readStore := func() string {
+		t.Helper()
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(saved)
+	}
+
+	// Loading alone must rewrite the store without the prompt text.
+	ConfigureAntigravitySessionStore(dir)
+	FlushAntigravitySessionStore()
+	if saved := readStore(); strings.Contains(saved, legacyPrompt) || !strings.Contains(saved, "t-legacy") {
+		t.Fatalf("loading a legacy store should keep its conversation without prompt text: %s", saved)
+	}
+
+	// An explicit-session Turn-1 retry reuses a conversation only when fingerprints
+	// match; the request's first turn ends in a newline that the old store trimmed.
+	legacyPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"` + legacyPrompt + `\n"}]}]}}`)
+	if got := ResolveAntigravityConversation("auth-legacy", "42", "", AntigravityRootFingerprint(legacyPayload), 0); got.TrajectoryID != "t-legacy" {
+		t.Fatalf("legacy fingerprint no longer matches its request: got trajectory %q", got.TrajectoryID)
+	}
+
+	// New conversations persist only the hash.
+	const newPrompt = "review this second pasted document"
+	newPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"` + newPrompt + `"}]}]}}`)
+	ResolveAntigravityConversation("auth-new", "", "-9", AntigravityRootFingerprint(newPayload), 0)
+	FlushAntigravitySessionStore()
+	if saved := readStore(); strings.Contains(saved, newPrompt) {
+		t.Fatalf("session store persists new prompt text: %s", saved)
+	}
+}
+
 func TestApplyAntigravitySystemPromptReplacements(t *testing.T) {
 	payload := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"<role>You are Amp Code running on Amp.</role>"}]}}}`)
 	out := ApplyAntigravitySystemPromptReplacements(payload, map[string]string{
