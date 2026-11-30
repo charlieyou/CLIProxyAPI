@@ -29,6 +29,5 @@ swap_size_mb = 512
   processes = ["app"]
 
 [[vm]]
-  cpu_kind = "shared"
-  cpus = 2
-  memory = "1024mb"
+  size = "shared-cpu-8x"
+  memory = "2048mb"
