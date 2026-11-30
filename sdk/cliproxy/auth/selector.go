@@ -1268,7 +1268,10 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 	qs := s.quotaSettings
 	if qs.Enabled && !qs.ReadOnlyMode && len(available) > 1 {
 		if snapshots := quotaSnapshotsFromContext(ctx); snapshots != nil {
-			available = rankAuthsByQuota(available, snapshots, qs, now)
+			if model == "" {
+				model = quotaRouteModelFromContext(ctx)
+			}
+			available = rankAuthsByQuota(available, snapshots, qs, model, now)
 		}
 	}
 	if reserve := capacityReserverFromContext(ctx); reserve != nil {
@@ -1285,21 +1288,25 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 // Tier 0: enabled + known + has expiration (drain expiring quotas first)
 // Tier 1: enabled + known + no expiration (no urgency)
 // Tier 2: enabled + unknown (no quota data yet)
-// Tier 3: provider not enabled for quota refresh
-func rankAuthsByQuota(available []*Auth, snapshots map[string]QuotaWindowState, qs QuotaRefreshSettings, now time.Time) []*Auth {
+// Tier 3: enabled + known + weekly usage has reached the capacity held back for
+// model-scoped limits that model does not use (see scopedReserveReached)
+// Tier 4: provider not enabled for quota refresh
+func rankAuthsByQuota(available []*Auth, snapshots map[string]QuotaWindowState, qs QuotaRefreshSettings, model string, now time.Time) []*Auth {
 	type authSortData struct {
 		metrics quotaMetrics
 		tier    int
 	}
 	sortData := make(map[string]authSortData, len(available))
 	for _, auth := range available {
-		data := authSortData{tier: 3}
+		data := authSortData{tier: 4}
 		if slices.Contains(qs.EnabledProviders, auth.Provider) {
 			metrics, known := quotaMetricsFromSnapshot(snapshots[auth.ID], now, qs.StaleThreshold)
 			data.metrics = metrics
 			switch {
 			case !known:
 				data.tier = 2
+			case scopedReserveReached(snapshots[auth.ID].Windows, model, now):
+				data.tier = 3
 			case metrics.hasExpiration:
 				data.tier = 0
 			default:
@@ -1316,16 +1323,17 @@ func rankAuthsByQuota(available []*Auth, snapshots map[string]QuotaWindowState, 
 			soonestStr = soonest.Format(time.RFC3339)
 		}
 		log.Debugf("quota selection candidate auth_id=%s provider=%s tier=%d known=%t has_expiration=%t used_percent=%.2f soonest_reset=%s",
-			auth.ID, auth.Provider, data.tier, data.tier < 2, data.metrics.hasExpiration, data.metrics.usedPercent, soonestStr)
+			auth.ID, auth.Provider, data.tier, data.tier != 2 && data.tier != 4, data.metrics.hasExpiration, data.metrics.usedPercent, soonestStr)
 	}
 
-	var earliestTimeToReset time.Duration
+	// Each tier ranked by reset time anchors its own cohorts.
+	earliestTimeToReset := map[int]time.Duration{}
 	for _, data := range sortData {
-		if data.tier != 0 {
+		if data.tier != 0 && data.tier != 3 {
 			continue
 		}
-		if earliestTimeToReset == 0 || data.metrics.timeToReset < earliestTimeToReset {
-			earliestTimeToReset = data.metrics.timeToReset
+		if earliest, ok := earliestTimeToReset[data.tier]; !ok || data.metrics.timeToReset < earliest {
+			earliestTimeToReset[data.tier] = data.metrics.timeToReset
 		}
 	}
 
@@ -1337,8 +1345,8 @@ func rankAuthsByQuota(available []*Auth, snapshots map[string]QuotaWindowState, 
 			return di.tier < dj.tier
 		}
 		switch di.tier {
-		case 0:
-			if cmp := compareQuotaMetrics(di.metrics, dj.metrics, earliestTimeToReset); cmp != 0 {
+		case 0, 3:
+			if cmp := compareQuotaMetrics(di.metrics, dj.metrics, earliestTimeToReset[di.tier]); cmp != 0 {
 				return cmp < 0
 			}
 		case 1:
@@ -1447,7 +1455,7 @@ func quotaMetricsFromSnapshot(snap QuotaWindowState, now time.Time, staleThresho
 }
 
 // compareQuotaMetrics compares two quota metrics using 5-minute cohorts anchored
-// to the earliest tier-0 reset. Cohorts remain stable while the eligible credentials
+// to the earliest reset in their tier. Cohorts remain stable while the eligible credentials
 // and their reset timestamps are unchanged; an exact 5-minute offset starts a new cohort.
 // Returns -1 if a is better, +1 if b is better, 0 if equal.
 func compareQuotaMetrics(a, b quotaMetrics, earliestTimeToReset time.Duration) int {
@@ -1475,6 +1483,31 @@ func compareQuotaMetrics(a, b quotaMetrics, earliestTimeToReset time.Duration) i
 		return 1
 	}
 	return 0
+}
+
+// scopedReserveReached reports whether a request for model should stop using a
+// credential so that its model-scoped allowances stay usable. A scoped window,
+// such as Claude's "seven_day_fable", draws on the "seven_day" window: Fable's
+// allowance is 50% of the weekly limit, so unused Fable needs up to 50% of the
+// weekly limit free. A request for any other model reaches the reserve once
+// weekly usage plus the unused scoped allowances, in weekly terms, hits 100%.
+// Such credentials rank after the others, so other models move to the next
+// credential and return to this one only when every credential is at its reserve.
+func scopedReserveReached(windows []QuotaWindow, model string, now time.Time) bool {
+	weekly, ok := quotaWindowNamed(windows, "seven_day")
+	if !ok || !weekly.ResetAt.After(now) {
+		return false
+	}
+	model = strings.ToLower(model)
+	reserve := 0.0
+	for _, w := range windows {
+		scope, scoped := strings.CutPrefix(w.Name, "seven_day_")
+		if !scoped || w.WeeklySharePercent <= 0 || !w.ResetAt.After(now) || strings.Contains(model, scope) {
+			continue
+		}
+		reserve += max(100-w.UsedPercent, 0) * w.WeeklySharePercent / 100
+	}
+	return reserve > 0 && weekly.UsedPercent+reserve >= 100
 }
 
 // soonestResetAt returns the reset time used for routing diagnostics.

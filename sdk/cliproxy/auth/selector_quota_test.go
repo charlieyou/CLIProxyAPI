@@ -2,10 +2,13 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -95,6 +98,88 @@ func TestManagerSelectAuth_QuotaAwareFillFirstUsesLegacySnapshots(t *testing.T) 
 	if !manager.useSchedulerFastPath() {
 		t.Fatal("useSchedulerFastPath() = false, want true once quota refresh is disabled")
 	}
+}
+
+// Fable's allowance is 50% of the weekly limit and its usage counts toward it, so
+// other models stop on a credential once weekly usage would leave too little for
+// the unused Fable allowance, and return to it only when every credential is there.
+func TestManagerSelectAuth_ClaudeHoldsBackWeeklyForFable(t *testing.T) {
+	now := time.Now()
+	type usage struct{ weekly, fable float64 }
+	pick := func(t *testing.T, model string, mixed bool, accounts ...usage) string {
+		t.Helper()
+		settings := QuotaRefreshSettings{Enabled: true, StaleThreshold: time.Hour, EnabledProviders: []string{"claude"}}
+		manager := NewManager(nil, NewFillFirstSelector(settings), nil)
+		manager.SetQuotaRefreshSettings(settings)
+		manager.executors["claude"] = schedulerTestExecutor{}
+		for i, u := range accounts {
+			// Accounts are listed in reset order: the first resets soonest.
+			resetAt := now.Add(time.Duration(24*(i+1)) * time.Hour)
+			auth := &Auth{ID: fmt.Sprintf("%s-%d", t.Name(), i), Provider: "claude", Status: StatusActive,
+				QuotaWindows: QuotaWindowState{LastFetchedAt: now, Windows: []QuotaWindow{
+					{Name: "seven_day", ResetAt: resetAt, UsedPercent: u.weekly},
+					{Name: "seven_day_fable", ResetAt: resetAt, UsedPercent: u.fable, WeeklySharePercent: 50},
+				}}}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}, {ID: "claude-fable-5-2"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+			if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+		}
+		var got *Auth
+		var errPick error
+		if mixed {
+			got, _, _, errPick = manager.pickNextMixed(context.Background(), []string{"claude"}, model, cliproxyexecutor.Options{}, nil)
+		} else {
+			got, errPick = manager.SelectAuth(context.Background(), "claude", model, cliproxyexecutor.Options{})
+		}
+		if errPick != nil || got == nil {
+			t.Fatalf("pick(%s) = %+v, %v", model, got, errPick)
+		}
+		return strings.TrimPrefix(got.ID, t.Name()+"-")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		model    string
+		accounts []usage
+		want     string
+	}{
+		{"opus below the reserve stays on the soonest reset", "claude-opus-5-5", []usage{{49, 0}, {10, 0}}, "0"},
+		{"opus at the reserve moves to the next credential", "claude-opus-5-5", []usage{{50, 0}, {10, 0}}, "1"},
+		// 40% of Fable used is 20% of the weekly limit; the other 30% stays free, so the cap is 70%.
+		{"used Fable shrinks the reserve", "claude-opus-5-5", []usage{{69, 40}, {10, 0}}, "0"},
+		{"used Fable reserve reached", "claude-opus-5-5", []usage{{70, 40}, {10, 0}}, "1"},
+		{"Fable exhausted holds nothing back", "claude-opus-5-5", []usage{{90, 100}, {10, 0}}, "0"},
+		{"every credential at the reserve returns to the soonest reset", "claude-opus-5-5", []usage{{60, 0}, {75, 50}, {50, 0}}, "0"},
+		{"Fable itself keeps the soonest reset", "claude-fable-5-2", []usage{{50, 0}, {10, 0}}, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pick(t, tc.model, false, tc.accounts...); got != tc.want {
+				t.Fatalf("SelectAuth(%s) picked account %s, want %s", tc.model, got, tc.want)
+			}
+		})
+	}
+	t.Run("a credential without usage data ranks before a capped one", func(t *testing.T) {
+		resetAt := now.Add(24 * time.Hour)
+		snapshots := map[string]QuotaWindowState{
+			"capped": {LastFetchedAt: now, Windows: []QuotaWindow{
+				{Name: "seven_day", ResetAt: resetAt, UsedPercent: 50},
+				{Name: "seven_day_fable", ResetAt: resetAt, WeeklySharePercent: 50},
+			}},
+			"unknown": {LastFetchedAt: now},
+		}
+		settings := QuotaRefreshSettings{Enabled: true, StaleThreshold: time.Hour, EnabledProviders: []string{"claude"}}
+		ranked := rankAuthsByQuota([]*Auth{{ID: "capped", Provider: "claude"}, {ID: "unknown", Provider: "claude"}}, snapshots, settings, "claude-opus-5-5", now)
+		if ranked[0].ID != "unknown" {
+			t.Fatalf("rankAuthsByQuota() ranked %s first, want unknown", ranked[0].ID)
+		}
+	})
+	t.Run("mixed providers", func(t *testing.T) {
+		if got := pick(t, "claude-opus-5-5", true, usage{50, 0}, usage{10, 0}); got != "1" {
+			t.Fatalf("pickNextMixed picked account %s, want 1", got)
+		}
+	})
 }
 
 func TestCompareQuotaMetrics_NearbyResetsStayInSameCohort(t *testing.T) {
@@ -192,7 +277,7 @@ func TestFillFirstSelectorPick_AntigravityPrefersGeminiWeekly(t *testing.T) {
 	}
 	settings := QuotaRefreshSettings{Enabled: true, StaleThreshold: time.Hour, EnabledProviders: []string{"antigravity"}}
 	auths := []*Auth{{ID: "fresh", Provider: "antigravity"}, {ID: "rolled", Provider: "antigravity"}, {ID: "a", Provider: "antigravity"}, {ID: "idle", Provider: "antigravity"}}
-	ranked := rankAuthsByQuota(auths, snapshots, settings, now)
+	ranked := rankAuthsByQuota(auths, snapshots, settings, "", now)
 	got := make([]string, len(ranked))
 	for i, auth := range ranked {
 		got[i] = auth.ID

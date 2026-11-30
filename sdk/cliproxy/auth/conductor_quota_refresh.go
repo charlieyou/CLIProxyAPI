@@ -38,6 +38,19 @@ func quotaSnapshotsFromContext(ctx context.Context) map[string]QuotaWindowState 
 	return snapshots
 }
 
+// quotaRouteModelContextKey carries the requested model to FillFirstSelector,
+// which built-in selectors otherwise receive as "".
+type quotaRouteModelContextKey struct{}
+
+func withQuotaRouteModel(ctx context.Context, model string) context.Context {
+	return context.WithValue(ctx, quotaRouteModelContextKey{}, model)
+}
+
+func quotaRouteModelFromContext(ctx context.Context) string {
+	model, _ := ctx.Value(quotaRouteModelContextKey{}).(string)
+	return model
+}
+
 // SetQuotaRefreshSettings updates the quota refresh configuration for 429 handler integration.
 func (m *Manager) SetQuotaRefreshSettings(cfg QuotaRefreshSettings) {
 	if m == nil {

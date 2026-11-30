@@ -67,10 +67,10 @@ func quotaRecoveryWindowApplies(provider, name, model string) bool {
 		switch name {
 		case "five_hour", "seven_day":
 			return true
-		case "seven_day_opus":
-			return strings.Contains(model, "opus")
-		case "seven_day_sonnet":
-			return strings.Contains(model, "sonnet")
+		}
+		// Model-scoped windows: seven_day_opus, seven_day_sonnet, seven_day_fable.
+		if scope, ok := strings.CutPrefix(name, "seven_day_"); ok && scope != "" {
+			return strings.Contains(model, scope)
 		}
 	case "codex":
 		return name == "primary" || name == "secondary"

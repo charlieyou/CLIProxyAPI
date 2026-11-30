@@ -361,6 +361,10 @@ type QuotaWindow struct {
 	// RequestAllowed reports whether the provider says this credential can accept requests.
 	// Nil means the provider did not supply an authoritative availability signal.
 	RequestAllowed *bool `json:"request_allowed,omitempty"`
+	// WeeklySharePercent is set on a model-scoped window, such as Claude's
+	// "seven_day_fable", whose usage also counts toward the "seven_day" window. It
+	// is the scoped allowance as a percentage of the "seven_day" limit.
+	WeeklySharePercent float64 `json:"weekly_share_percent,omitempty"`
 }
 
 // QuotaWindowState tracks usage windows fetched from the provider usage endpoint.

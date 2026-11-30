@@ -2662,7 +2662,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if quotaSnapshots != nil {
-			selectorCtx = WithQuotaSnapshots(selectorCtx, quotaSnapshots)
+			selectorCtx = withQuotaRouteModel(WithQuotaSnapshots(selectorCtx, quotaSnapshots), model)
 		}
 		selectorCtx, claimReservation := m.withCapacityReserver(selectorCtx, selector, selectorAuths, opts)
 		if accountingAuths != nil {
@@ -3171,7 +3171,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if quotaSnapshots != nil {
-			selectorCtx = WithQuotaSnapshots(selectorCtx, quotaSnapshots)
+			selectorCtx = withQuotaRouteModel(WithQuotaSnapshots(selectorCtx, quotaSnapshots), model)
 		}
 		selectorCtx, claimReservation := m.withCapacityReserver(selectorCtx, selector, selectorAuths, opts)
 		if accountingAuths != nil {

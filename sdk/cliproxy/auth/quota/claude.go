@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,6 +80,24 @@ func (p *ClaudeQuotaProvider) FetchWindows(ctx context.Context, a *auth.Auth, mo
 		SevenDay       *windowData `json:"seven_day"`
 		SevenDayOpus   *windowData `json:"seven_day_opus"`
 		SevenDaySonnet *windowData `json:"seven_day_sonnet"`
+		// Limits lists the plan's limits; a "weekly_scoped" entry is a per-model
+		// weekly allowance, such as Fable's, carved out of the weekly limit.
+		Limits []struct {
+			Kind     string   `json:"kind"`
+			Percent  *float64 `json:"percent"`
+			ResetsAt string   `json:"resets_at"`
+			Scope    *struct {
+				Model *struct {
+					DisplayName string `json:"display_name"`
+				} `json:"model"`
+			} `json:"scope"`
+		} `json:"limits"`
+		// WeeklyScopedShares gives each scoped limit's allowance as a percentage
+		// of the weekly limit, by its index in Limits.
+		WeeklyScopedShares []struct {
+			LimitIndex               int     `json:"limit_index"`
+			AllowancePercentOfWeekly float64 `json:"allowance_percent_of_weekly"`
+		} `json:"weekly_scoped_shares"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("claude quota parse failed: %w", err)
@@ -110,6 +129,41 @@ func (p *ClaudeQuotaProvider) FetchWindows(ctx context.Context, a *auth.Auth, mo
 			ResetAt:     resetAt,
 			UsedPercent: *window.Utilization,
 		})
+	}
+	// A model-scoped weekly limit becomes a "seven_day_<model>" window, such as
+	// "seven_day_fable", carrying its share of the weekly limit. It resets with
+	// the weekly window, whose reset time stands in for a missing one.
+	weeklyIndex := slices.IndexFunc(windows, func(w auth.QuotaWindow) bool { return w.Name == "seven_day" })
+	for i, limit := range result.Limits {
+		if limit.Kind != "weekly_scoped" || limit.Percent == nil || *limit.Percent < 0 || limit.Scope == nil || limit.Scope.Model == nil {
+			continue
+		}
+		scope := strings.ToLower(strings.TrimSpace(limit.Scope.Model.DisplayName))
+		if scope == "" {
+			continue
+		}
+		name := "seven_day_" + scope
+		if slices.ContainsFunc(windows, func(w auth.QuotaWindow) bool { return w.Name == name }) {
+			continue
+		}
+		var resetAt time.Time
+		switch {
+		case strings.TrimSpace(limit.ResetsAt) != "":
+			if resetAt, err = time.Parse(time.RFC3339Nano, limit.ResetsAt); err != nil {
+				return nil, fmt.Errorf("claude quota parse failed: %w", err)
+			}
+		case weeklyIndex >= 0:
+			resetAt = windows[weeklyIndex].ResetAt
+		default:
+			continue
+		}
+		window := auth.QuotaWindow{Name: name, ResetAt: resetAt, UsedPercent: *limit.Percent}
+		for _, share := range result.WeeklyScopedShares {
+			if share.LimitIndex == i {
+				window.WeeklySharePercent = share.AllowancePercentOfWeekly
+			}
+		}
+		windows = append(windows, window)
 	}
 
 	// Only return schema mismatch error when NO windows could be extracted
