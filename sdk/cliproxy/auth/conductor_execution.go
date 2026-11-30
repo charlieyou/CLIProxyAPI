@@ -1582,7 +1582,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		auth, executor, provider, errPick := m.pickNextMixed(withoutCapacityWait(ctx), providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}

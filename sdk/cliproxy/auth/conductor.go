@@ -56,6 +56,9 @@ type CapacityReporter interface {
 	// would make the request wait. The executor receives key in the request's
 	// CapacityReservationMetadataKey metadata.
 	ReserveCapacity(auth *Auth, key string, force bool) bool
+	// WaitCapacity blocks until ReserveCapacity would accept a request, without
+	// force, on at least one of auths, or until ctx is done.
+	WaitCapacity(ctx context.Context, auths []*Auth) error
 }
 
 // HomePluginRequestAuthPreparer lets a credential provider also prepare auth

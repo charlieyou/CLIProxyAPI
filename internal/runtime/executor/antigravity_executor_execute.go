@@ -80,6 +80,14 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 		return resp, errValidate
 	}
 	req.Payload = originalPayload
+	// Take the credential's slot before reading its access token, so a request
+	// that waits for a slot cannot carry a token that expired while it waited.
+	releaseRateLimit, errLimit := e.acquireAntigravityRateLimit(ctx, auth, opts)
+	if errLimit != nil {
+		err = errLimit
+		return resp, err
+	}
+	defer releaseRateLimit()
 	token, updatedAuth, errToken := e.ensureAccessToken(ctx, auth)
 	if errToken != nil {
 		return resp, errToken
@@ -153,12 +161,6 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 		err = errReq
 		return resp, err
 	}
-	releaseRateLimit, errLimit := e.acquireAntigravityRateLimit(ctx, auth, opts)
-	if errLimit != nil {
-		err = errLimit
-		return resp, err
-	}
-	defer releaseRateLimit()
 	httpResp, usedAICode, errDo := e.doAntigravityStreamRequest(ctx, httpClient, baseHTTPClient, auth, token, baseURL, baseModel, false, useCredits, prepared)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)

@@ -1155,3 +1155,74 @@ func TestAntigravityExecuteStream_ConcurrencyCapReleasesAfterStreamClose(t *test
 	}
 	release3()
 }
+
+// A request waiting for a busy credential's slot must read the access token
+// only once it holds the slot, so a token that expires while it waits is
+// refreshed instead of sent.
+func TestAntigravityExecute_TakesRateLimitSlotBeforeAccessToken(t *testing.T) {
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{MaxConcurrentRequests: 1}}
+	exec := NewAntigravityExecutor(cfg)
+	req := cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatAntigravity,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+	runs := map[string]func(context.Context, *cliproxyauth.Auth) error{
+		"Execute": func(ctx context.Context, auth *cliproxyauth.Auth) error {
+			_, err := exec.Execute(ctx, auth, req, opts)
+			return err
+		},
+		"ExecuteStream": func(ctx context.Context, auth *cliproxyauth.Auth) error {
+			_, err := exec.ExecuteStream(ctx, auth, req, opts)
+			return err
+		},
+	}
+	for name, run := range runs {
+		t.Run(name, func(t *testing.T) {
+			helps.ResetAntigravityRateLimiters()
+			t.Cleanup(helps.ResetAntigravityRateLimiters)
+			// With no access or refresh token, reading the token fails at once.
+			auth := &cliproxyauth.Auth{ID: "ag-slot-before-token-" + name, Provider: "antigravity", Metadata: map[string]any{"project_id": "proj"}}
+			release, errAcquire := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(auth), 1, 0)
+			if errAcquire != nil {
+				t.Fatalf("AcquireAntigravityRateLimit() error = %v", errAcquire)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			if err := run(ctx, auth); !errors.Is(err, context.DeadlineExceeded) {
+				release()
+				t.Fatalf("%s while the only slot was taken: error = %v, want it to wait for the slot before reading the token", name, err)
+			}
+			release()
+			var sErr statusErr
+			if err := run(context.Background(), auth); !errors.As(err, &sErr) || sErr.code != http.StatusUnauthorized {
+				t.Fatalf("%s with the slot free: error = %v, want the 401 from reading the missing token", name, err)
+			}
+		})
+	}
+}
+
+// WaitCapacity must check the same per-credential limiter entries that
+// ReserveCapacity and the request's slot use.
+func TestAntigravityExecutorWaitCapacity_BlocksWhileCredentialBusy(t *testing.T) {
+	helps.ResetAntigravityRateLimiters()
+	t.Cleanup(helps.ResetAntigravityRateLimiters)
+	exec := NewAntigravityExecutor(&config.Config{Antigravity: config.AntigravityConfig{MaxConcurrentRequests: 1}})
+	auth := &cliproxyauth.Auth{ID: "ag-wait-capacity", Provider: "antigravity"}
+	if !exec.ReserveCapacity(auth, "routed", false) {
+		t.Fatal("ReserveCapacity() on an idle credential = false")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := exec.WaitCapacity(ctx, []*cliproxyauth.Auth{auth}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitCapacity() while the only slot is reserved: error = %v, want context.DeadlineExceeded", err)
+	}
+	helps.ReleaseAntigravityReservation(antigravityTransportScope(auth), "routed")
+	if err := exec.WaitCapacity(context.Background(), []*cliproxyauth.Auth{auth}); err != nil {
+		t.Fatalf("WaitCapacity() after the reservation was released: error = %v", err)
+	}
+}

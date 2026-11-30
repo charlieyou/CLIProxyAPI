@@ -2344,14 +2344,67 @@ func (m *Manager) useSchedulerFastPath() bool {
 
 type capacityReserverContextKey struct{}
 
-// capacityReserverFromContext returns the function fill-first uses to claim a
-// slot on a candidate, or nil when no candidate has a capacity cap.
-func capacityReserverFromContext(ctx context.Context) func(*Auth) bool {
+// capacityReserver lets fill-first claim a slot on a candidate and, when every
+// candidate is busy, wait until one of them frees a slot.
+type capacityReserver struct {
+	// reserve claims a slot on auth, reporting false when auth is busy.
+	reserve func(auth *Auth) bool
+	// wait blocks until reserve may succeed on one of busy, all of which
+	// reserve rejected, or until ctx is done.
+	wait func(ctx context.Context, busy []*Auth) error
+}
+
+// capacityReselectInterval bounds how long a request waits for capacity on the
+// credentials it saw busy before selecting again, so it also notices a
+// credential that left cooldown or was added while it waited.
+const capacityReselectInterval = 5 * time.Second
+
+// capacityBusyError reports that every fill-first candidate was at its
+// capacity cap. The manager waits on it and then selects again.
+type capacityBusyError struct {
+	wait func(ctx context.Context) error
+}
+
+func (e *capacityBusyError) Error() string {
+	return "every eligible credential is at its capacity cap"
+}
+
+// waitIfCapacityBusy waits when errPick reports every candidate busy, and
+// reports whether the caller should select again.
+func waitIfCapacityBusy(ctx context.Context, errPick error) (bool, error) {
+	var busy *capacityBusyError
+	if !errors.As(errPick, &busy) {
+		return false, nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, capacityReselectInterval)
+	defer cancel()
+	errWait := busy.wait(waitCtx)
+	if errCtx := ctx.Err(); errCtx != nil {
+		return false, errCtx
+	}
+	if errWait != nil && !errors.Is(errWait, context.DeadlineExceeded) {
+		return false, errWait
+	}
+	return true, nil
+}
+
+type capacityWaitDisabledKey struct{}
+
+// withoutCapacityWait marks a selection whose request never takes a capacity
+// slot, such as a locally computed token count, so it neither reserves nor
+// waits for one.
+func withoutCapacityWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, capacityWaitDisabledKey{}, true)
+}
+
+// capacityReserverFromContext returns what fill-first uses to claim a slot on
+// a candidate, or nil when no candidate has a capacity cap.
+func capacityReserverFromContext(ctx context.Context) *capacityReserver {
 	if ctx == nil {
 		return nil
 	}
-	reserve, _ := ctx.Value(capacityReserverContextKey{}).(func(*Auth) bool)
-	return reserve
+	reserver, _ := ctx.Value(capacityReserverContextKey{}).(*capacityReserver)
+	return reserver
 }
 
 func (m *Manager) hasCapacityLimitedExecutor() bool {
@@ -2368,18 +2421,24 @@ func (m *Manager) hasCapacityLimitedExecutor() bool {
 // withCapacityReserver lets fill-first, alone or as the session-affinity
 // fallback, claim a slot on each candidate it considers, so it passes over a
 // credential that would make the request wait. Claiming while picking keeps
-// simultaneous requests from all choosing the same last free slot. The claim is
-// keyed to this attempt through opts.Metadata, so only this attempt's request
-// turns it into a slot. Call the returned function with the selected auth: it
-// reserves a slot, past any cap, when the pick made none (a session-affinity
-// binding, or every candidate busy), so every routed request counts before it
-// reaches its executor. Must be called without m.mu held.
+// simultaneous requests from all choosing the same last free slot. When every
+// candidate is busy, the manager waits for whichever frees a slot first and
+// selects again, so overflow queues on the whole tier instead of behind one
+// credential. A request marked withoutCapacityWait skips all of this. The claim
+// is keyed to this attempt through opts.Metadata, so only this attempt's
+// request turns it into a slot. Call the returned function with the selected
+// auth: it reserves a slot, past any cap, when the pick made none (a
+// session-affinity binding), so every routed request counts before it reaches
+// its executor. Must be called without m.mu held.
 func (m *Manager) withCapacityReserver(ctx context.Context, selector Selector, auths []*Auth, opts cliproxyexecutor.Options) (context.Context, func(*Auth)) {
 	noClaim := func(*Auth) {}
 	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
 		selector = affinity.fallback
 	}
 	if _, fillFirst := selector.(*FillFirstSelector); !fillFirst {
+		return ctx, noClaim
+	}
+	if noWait, _ := ctx.Value(capacityWaitDisabledKey{}).(bool); noWait {
 		return ctx, noClaim
 	}
 	reporters := make(map[string]CapacityReporter)
@@ -2409,7 +2468,19 @@ func (m *Manager) withCapacityReserver(ctx context.Context, selector Selector, a
 			reporter.ReserveCapacity(selected, key, true)
 		}
 	}
-	return context.WithValue(ctx, capacityReserverContextKey{}, reserve), claim
+	wait := func(ctx context.Context, busy []*Auth) error {
+		// Wait only on credentials of one executor: another executor's
+		// credentials are unknown to its limiter.
+		reporter := reporters[busy[0].ID]
+		same := make([]*Auth, 0, len(busy))
+		for _, auth := range busy {
+			if reporters[auth.ID] == reporter {
+				same = append(same, auth)
+			}
+		}
+		return reporter.WaitCapacity(ctx, same)
+	}
+	return context.WithValue(ctx, capacityReserverContextKey{}, &capacityReserver{reserve: reserve, wait: wait}), claim
 }
 
 func shouldRetrySchedulerPick(err error) bool {
@@ -2516,6 +2587,19 @@ func requestAwareCredSelectionRequired(ctx context.Context, auth *Auth, clientHe
 }
 
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	for {
+		auth, exec, errPick := m.pickNextLegacyOnce(ctx, provider, model, opts, tried)
+		retry, errWait := waitIfCapacityBusy(ctx, errPick)
+		if errWait != nil {
+			return nil, nil, errWait
+		}
+		if !retry {
+			return auth, exec, errPick
+		}
+	}
+}
+
+func (m *Manager) pickNextLegacyOnce(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
 		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
@@ -3010,6 +3094,19 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 }
 
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	for {
+		auth, exec, provider, errPick := m.pickNextMixedLegacyOnce(ctx, providers, model, opts, tried)
+		retry, errWait := waitIfCapacityBusy(ctx, errPick)
+		if errWait != nil {
+			return nil, nil, "", errWait
+		}
+		if !retry {
+			return auth, exec, provider, errPick
+		}
+	}
+}
+
+func (m *Manager) pickNextMixedLegacyOnce(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
 		return m.pickNextViaHome(ctx, model, opts, tried)

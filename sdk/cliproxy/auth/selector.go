@@ -1255,7 +1255,9 @@ func saturatingAddInt64(value, delta int64) int64 {
 // WithQuotaSnapshots and candidates are ranked by their usage windows.
 // When the manager supplies a capacity reserver, Pick claims a slot on the first
 // candidate that can start the request without waiting on its executor's
-// concurrency or rate cap, and falls back to the first candidate when all are busy.
+// concurrency or rate cap. When all are busy, it returns a capacityBusyError so
+// the manager waits for any of them to free a slot and selects again, instead
+// of pinning overflow to the first candidate.
 func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
 	_ = opts
 	now := time.Now()
@@ -1274,12 +1276,17 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 			available = rankAuthsByQuota(available, snapshots, qs, model, now)
 		}
 	}
-	if reserve := capacityReserverFromContext(ctx); reserve != nil {
+	if capacity := capacityReserverFromContext(ctx); capacity != nil {
 		for _, auth := range available {
-			if reserve(auth) {
+			if capacity.reserve(auth) {
 				return auth, nil
 			}
 		}
+		// Every candidate is busy: the manager waits for whichever frees a
+		// slot first, then selects again from fresh state.
+		return nil, &capacityBusyError{wait: func(ctx context.Context) error {
+			return capacity.wait(ctx, available)
+		}}
 	}
 	return available[0], nil
 }

@@ -29,6 +29,11 @@ type AntigravityRateLimiter struct {
 	now      func() time.Time
 	newTimer func(time.Duration) (<-chan time.Time, func())
 	onBlock  func()
+
+	// changed is closed, and then cleared, whenever any credential frees a slot
+	// or drops a claim, waking WaitForCapacity callers.
+	changedMu sync.Mutex
+	changed   chan struct{}
 }
 
 type antigravityRateEntry struct {
@@ -68,6 +73,12 @@ func AntigravityReserve(credScope, key string, maxConcurrent, maxRPM int, force 
 	return defaultAntigravityRateLimiter.Reserve(credScope, key, maxConcurrent, maxRPM, force)
 }
 
+// AntigravityWaitForCapacity waits on the package-level limiter until one of
+// credScopes has a free slot. See AntigravityRateLimiter.WaitForCapacity.
+func AntigravityWaitForCapacity(ctx context.Context, credScopes []string, maxConcurrent, maxRPM int) error {
+	return defaultAntigravityRateLimiter.WaitForCapacity(ctx, credScopes, maxConcurrent, maxRPM)
+}
+
 // ReleaseAntigravityReservation drops the reservation key holds on credScope,
 // for a routed request that will not call Acquire.
 func ReleaseAntigravityReservation(credScope, key string) {
@@ -102,13 +113,7 @@ func (l *AntigravityRateLimiter) Reserve(credScope, key string, maxConcurrent, m
 	defer entry.mu.Unlock()
 
 	now := l.currentTime()
-	entry.pruneTimestampsLocked(now, l.rpmWindow())
-	entry.pruneReservationsLocked(now)
-	claimed := entry.pending + len(entry.reservations)
-	if !force && maxConcurrent > 0 && entry.inFlight+claimed >= maxConcurrent {
-		return false
-	}
-	if !force && maxRPM > 0 && len(entry.timestamps)+claimed >= maxRPM {
+	if !entry.hasCapacityLocked(now, l.rpmWindow(), maxConcurrent, maxRPM) && !force {
 		return false
 	}
 	if entry.reservations == nil {
@@ -132,6 +137,106 @@ func (l *AntigravityRateLimiter) ReleaseReservation(credScope, key string) {
 	entry.mu.Lock()
 	delete(entry.reservations, key)
 	entry.mu.Unlock()
+	l.signalChanged()
+}
+
+// WaitForCapacity blocks until Reserve would accept a request, without force,
+// on at least one of credScopes, or until ctx is done. Routing uses it to queue
+// a request on every eligible credential at once and take whichever frees a
+// slot first, instead of queueing behind one credential in Acquire.
+func (l *AntigravityRateLimiter) WaitForCapacity(ctx context.Context, credScopes []string, maxConcurrent, maxRPM int) error {
+	if l == nil || len(credScopes) == 0 || (maxConcurrent <= 0 && maxRPM <= 0) {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return errCtx
+		}
+		// Take the signal before checking, so a release between the check and
+		// the wait still wakes this caller.
+		changed := l.changedSignal()
+		now := l.currentTime()
+		wake, free := l.nextCapacityChange(now, credScopes, maxConcurrent, maxRPM)
+		if free {
+			return nil
+		}
+		var timerCh <-chan time.Time
+		stopTimer := func() {}
+		if !wake.IsZero() {
+			timerCh, stopTimer = l.startTimer(wake.Sub(now))
+		}
+		if l.onBlock != nil {
+			l.onBlock()
+		}
+		select {
+		case <-ctx.Done():
+			stopTimer()
+			return ctx.Err()
+		case <-changed:
+		case <-timerCh:
+		}
+		stopTimer()
+	}
+}
+
+// nextCapacityChange reports whether any of credScopes has a free slot and,
+// when none does, the earliest time an RPM timestamp or a reservation expires
+// on one of them (zero when only a release can free a slot).
+func (l *AntigravityRateLimiter) nextCapacityChange(now time.Time, credScopes []string, maxConcurrent, maxRPM int) (wake time.Time, free bool) {
+	window := l.rpmWindow()
+	earliest := func(t time.Time) {
+		if wake.IsZero() || t.Before(wake) {
+			wake = t
+		}
+	}
+	for _, scope := range credScopes {
+		l.mu.Lock()
+		entry := l.entries[scope]
+		l.mu.Unlock()
+		if entry == nil {
+			return time.Time{}, true
+		}
+		entry.mu.Lock()
+		if entry.hasCapacityLocked(now, window, maxConcurrent, maxRPM) {
+			entry.mu.Unlock()
+			return time.Time{}, true
+		}
+		if maxRPM > 0 && len(entry.timestamps) > 0 {
+			earliest(entry.timestamps[0].Add(window))
+		}
+		for _, expiry := range entry.reservations {
+			earliest(expiry)
+		}
+		entry.mu.Unlock()
+	}
+	return wake, false
+}
+
+func (l *AntigravityRateLimiter) changedSignal() <-chan struct{} {
+	l.changedMu.Lock()
+	defer l.changedMu.Unlock()
+	if l.changed == nil {
+		l.changed = make(chan struct{})
+	}
+	return l.changed
+}
+
+func (l *AntigravityRateLimiter) signalChanged() {
+	l.changedMu.Lock()
+	if l.changed != nil {
+		close(l.changed)
+		l.changed = nil
+	}
+	l.changedMu.Unlock()
+}
+
+// abandon drops the pending claim of an Acquire that stopped waiting on entry.
+func (l *AntigravityRateLimiter) abandon(entry *antigravityRateEntry) {
+	entry.decrementPending()
+	l.signalChanged()
 }
 
 // ResetAntigravityRateLimiters clears all per-credential state on the
@@ -170,7 +275,7 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 
 	for {
 		if errCtx := ctx.Err(); errCtx != nil {
-			entry.decrementPending()
+			l.abandon(entry)
 			return nil, errCtx
 		}
 
@@ -191,7 +296,10 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 				entry.inFlight++
 				var once sync.Once
 				rel = func() {
-					once.Do(entry.releaseSlot)
+					once.Do(func() {
+						entry.releaseSlot()
+						l.signalChanged()
+					})
 				}
 			} else {
 				rel = noopRateLimitRelease
@@ -215,7 +323,7 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 			select {
 			case <-ctx.Done():
 				stopTimer()
-				entry.decrementPending()
+				l.abandon(entry)
 				return nil, ctx.Err()
 			case <-timerCh:
 				stopTimer()
@@ -231,7 +339,7 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 		}
 		select {
 		case <-ctx.Done():
-			entry.decrementPending()
+			l.abandon(entry)
 			return nil, ctx.Err()
 		case <-waitCh:
 		}
@@ -340,6 +448,19 @@ func (e *antigravityRateEntry) releaseSlot() {
 	close(e.notify)
 	e.notify = make(chan struct{})
 	e.mu.Unlock()
+}
+
+// hasCapacityLocked reports whether a new request fits under both caps,
+// counting in-flight, waiting, and reserved requests.
+// REQUIRES: caller holds e.mu.
+func (e *antigravityRateEntry) hasCapacityLocked(now time.Time, window time.Duration, maxConcurrent, maxRPM int) bool {
+	e.pruneTimestampsLocked(now, window)
+	e.pruneReservationsLocked(now)
+	claimed := e.pending + len(e.reservations)
+	if maxConcurrent > 0 && e.inFlight+claimed >= maxConcurrent {
+		return false
+	}
+	return maxRPM <= 0 || len(e.timestamps)+claimed < maxRPM
 }
 
 func (e *antigravityRateEntry) pruneReservationsLocked(now time.Time) {

@@ -183,7 +183,7 @@ routing:
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
   # fill-first skips a credential that is at its Antigravity max-concurrent-requests or
   # max-rpm cap while another credential in the same priority tier is free; when all are
-  # busy, the request queues on the first one.
+  # busy, the request waits for whichever of them frees a slot first.
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.
   # Sticky requests (including inherited and LCP bindings) also consume weighted credits

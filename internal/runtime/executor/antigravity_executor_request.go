@@ -600,6 +600,19 @@ func (e *AntigravityExecutor) ReserveCapacity(auth *cliproxyauth.Auth, key strin
 	return helps.AntigravityReserve(antigravityTransportScope(auth), key, e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM, force)
 }
 
+// WaitCapacity blocks until ReserveCapacity would accept a request, without
+// force, on at least one of auths, or until ctx is done.
+func (e *AntigravityExecutor) WaitCapacity(ctx context.Context, auths []*cliproxyauth.Auth) error {
+	if !e.CapacityLimited() {
+		return nil
+	}
+	scopes := make([]string, 0, len(auths))
+	for _, auth := range auths {
+		scopes = append(scopes, antigravityTransportScope(auth))
+	}
+	return helps.AntigravityWaitForCapacity(ctx, scopes, e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM)
+}
+
 func withAntigravityLatencyTrace(ctx context.Context, req *http.Request) *http.Request {
 	if req == nil || latencydiag.FromContext(ctx) == nil {
 		return req

@@ -2,9 +2,12 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -288,17 +291,34 @@ func TestFillFirstSelectorPick_AntigravityPrefersGeminiWeekly(t *testing.T) {
 	}
 }
 
-// capacityTestExecutor gives each credential `slots` reservations that are never released.
+// capacityTestExecutor gives each credential `slots` reservations that are
+// held until the test calls release.
 type capacityTestExecutor struct {
 	schedulerTestExecutor
 	limited  bool
 	slots    int
+	mu       sync.Mutex
 	reserved map[string]int
+	changed  chan struct{}
+	waiting  chan struct{}
+}
+
+func newCapacityTestExecutor(slots int) *capacityTestExecutor {
+	return &capacityTestExecutor{
+		schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"},
+		limited:               true,
+		slots:                 slots,
+		reserved:              map[string]int{},
+		changed:               make(chan struct{}),
+		waiting:               make(chan struct{}, 8),
+	}
 }
 
 func (e *capacityTestExecutor) CapacityLimited() bool { return e.limited }
 
 func (e *capacityTestExecutor) ReserveCapacity(auth *Auth, _ string, force bool) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if !force && e.reserved[auth.ID] >= e.slots {
 		return false
 	}
@@ -306,11 +326,45 @@ func (e *capacityTestExecutor) ReserveCapacity(auth *Auth, _ string, force bool)
 	return true
 }
 
+func (e *capacityTestExecutor) WaitCapacity(ctx context.Context, auths []*Auth) error {
+	for {
+		e.mu.Lock()
+		for _, auth := range auths {
+			if e.reserved[auth.ID] < e.slots {
+				e.mu.Unlock()
+				return nil
+			}
+		}
+		changed := e.changed
+		e.mu.Unlock()
+		e.waiting <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+func (e *capacityTestExecutor) release(id string) {
+	e.mu.Lock()
+	e.reserved[id]--
+	close(e.changed)
+	e.changed = make(chan struct{})
+	e.mu.Unlock()
+}
+
+func (e *capacityTestExecutor) reservedSnapshot() map[string]int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return maps.Clone(e.reserved)
+}
+
 func TestManagerSelectAuth_FillFirstSpillsOverBusyCredential(t *testing.T) {
-	exec := &capacityTestExecutor{schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, limited: true, slots: 1, reserved: map[string]int{}}
+	exec := newCapacityTestExecutor(1)
 	manager := NewManager(nil, NewFillFirstSelector(QuotaRefreshSettings{}), nil)
 	manager.executors["antigravity"] = exec
-	for _, id := range []string{"a", "b"} {
+	for _, id := range []string{"a", "b", "c"} {
 		if _, errRegister := manager.Register(context.Background(), &Auth{ID: id, Provider: "antigravity"}); errRegister != nil {
 			t.Fatalf("Register(%s) error = %v", id, errRegister)
 		}
@@ -320,18 +374,60 @@ func TestManagerSelectAuth_FillFirstSpillsOverBusyCredential(t *testing.T) {
 	}
 
 	// Three picks before any request starts, as when a burst arrives at once:
-	// the second must see the first's slot as taken, and the third queues on
-	// the first credential in fill-first order once every slot is taken.
-	for i, want := range []string{"a", "b", "a"} {
+	// each must see the earlier picks' slots as taken.
+	for i, want := range []string{"a", "b", "c"} {
 		got, errSelect := manager.SelectAuth(context.Background(), "antigravity", "", cliproxyexecutor.Options{})
 		if errSelect != nil || got == nil || got.ID != want {
 			t.Fatalf("pick %d: SelectAuth() = %v, %v; want %s", i+1, authIDOrNil(got), errSelect, want)
 		}
 	}
-	// The third pick made no reservation while choosing, so it reserves past the cap:
-	// a request heading to a credential always counts before it starts.
-	if exec.reserved["a"] != 2 || exec.reserved["b"] != 1 {
-		t.Fatalf("reserved = %v, want a:2 b:1", exec.reserved)
+
+	// A pick whose request takes no slot, such as a token count, neither waits
+	// nor reserves.
+	got, errSelect := manager.SelectAuth(withoutCapacityWait(context.Background()), "antigravity", "", cliproxyexecutor.Options{})
+	if errSelect != nil || got == nil || got.ID != "a" {
+		t.Fatalf("no-wait pick: SelectAuth() = %v, %v; want a", authIDOrNil(got), errSelect)
+	}
+	if got := exec.reservedSnapshot(); !maps.Equal(got, map[string]int{"a": 1, "b": 1, "c": 1}) {
+		t.Fatalf("reserved = %v, want one slot on each credential", got)
+	}
+
+	// With every slot taken, the next pick waits on all three credentials and
+	// takes the first to free a slot, here not the first in fill-first order,
+	// instead of queueing behind the first credential.
+	type pick struct {
+		auth *Auth
+		err  error
+	}
+	overflow := make(chan pick, 1)
+	go func() {
+		got, errSelect := manager.SelectAuth(context.Background(), "antigravity", "", cliproxyexecutor.Options{})
+		overflow <- pick{got, errSelect}
+	}()
+	select {
+	case got := <-overflow:
+		t.Fatalf("overflow pick returned %v, %v before any slot freed; want it to wait", authIDOrNil(got.auth), got.err)
+	case <-exec.waiting:
+	}
+	exec.release("b")
+	if got := <-overflow; got.err != nil || got.auth == nil || got.auth.ID != "b" {
+		t.Fatalf("overflow pick: SelectAuth() = %v, %v; want b", authIDOrNil(got.auth), got.err)
+	}
+	if got := exec.reservedSnapshot(); !maps.Equal(got, map[string]int{"a": 1, "b": 1, "c": 1}) {
+		t.Fatalf("reserved = %v, want one slot on each credential", got)
+	}
+
+	// A waiting pick ends when its request is canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	canceled := make(chan error, 1)
+	go func() {
+		_, errSelect := manager.SelectAuth(ctx, "antigravity", "", cliproxyexecutor.Options{})
+		canceled <- errSelect
+	}()
+	<-exec.waiting
+	cancel()
+	if errSelect := <-canceled; !errors.Is(errSelect, context.Canceled) {
+		t.Fatalf("canceled overflow pick: SelectAuth() error = %v, want context.Canceled", errSelect)
 	}
 
 	exec.limited = false

@@ -687,3 +687,78 @@ func TestAntigravityRateLimiter_Reserve(t *testing.T) {
 		t.Fatal("RPM slots should free once the window passes")
 	}
 }
+
+func TestAntigravityRateLimiter_WaitForCapacity(t *testing.T) {
+	clock := newFakeRateLimitClock(time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC))
+	limiter := NewAntigravityRateLimiter()
+	limiter.now = clock.Now
+	limiter.newTimer = clock.NewTimer
+	blocked := make(chan struct{}, 16)
+	limiter.onBlock = func() { blocked <- struct{}{} }
+	acquire := func(scope string, maxConcurrent, maxRPM int) func() {
+		t.Helper()
+		rel, err := limiter.Acquire(context.Background(), scope, maxConcurrent, maxRPM)
+		if err != nil {
+			t.Fatalf("Acquire(%q) error = %v", scope, err)
+		}
+		return rel
+	}
+	waitAsync := func(ctx context.Context, scopes []string, maxConcurrent, maxRPM int) chan error {
+		done := make(chan error, 1)
+		go func() { done <- limiter.WaitForCapacity(ctx, scopes, maxConcurrent, maxRPM) }()
+		select {
+		case err := <-done:
+			t.Fatalf("WaitForCapacity(%v) returned %v while every credential was busy", scopes, err)
+		case <-blocked:
+		}
+		return done
+	}
+
+	// A credential with a free slot, or no requests yet, returns at once.
+	relA := acquire("a", 1, 0)
+	if err := limiter.WaitForCapacity(context.Background(), []string{"a", "b"}, 1, 0); err != nil {
+		t.Fatalf("WaitForCapacity() with b idle error = %v", err)
+	}
+
+	// Concurrency cap: a waiter on a and b wakes when b, not the first, frees its slot.
+	relB := acquire("b", 1, 0)
+	done := waitAsync(context.Background(), []string{"a", "b"}, 1, 0)
+	relB()
+	if err := <-done; err != nil {
+		t.Fatalf("WaitForCapacity() after b released error = %v", err)
+	}
+	// A dropped reservation also frees a slot.
+	if !limiter.Reserve("b", "r1", 1, 0, false) {
+		t.Fatal("Reserve(b) should take b's free slot")
+	}
+	done = waitAsync(context.Background(), []string{"a", "b"}, 1, 0)
+	if d := <-clock.timerCreated; d != antigravityReservationTTL {
+		t.Fatalf("reservation wake timer = %v, want %v", d, antigravityReservationTTL)
+	}
+	limiter.ReleaseReservation("b", "r1")
+	if err := <-done; err != nil {
+		t.Fatalf("WaitForCapacity() after reservation released error = %v", err)
+	}
+	relA()
+
+	// RPM cap: the waiter wakes when the oldest request leaves the window.
+	acquire("rpm", 0, 1)()
+	done = waitAsync(context.Background(), []string{"rpm"}, 0, 1)
+	if d := <-clock.timerCreated; d != time.Minute {
+		t.Fatalf("RPM wake timer = %v, want 1m", d)
+	}
+	clock.Advance(time.Minute)
+	if err := <-done; err != nil {
+		t.Fatalf("WaitForCapacity() after RPM window error = %v", err)
+	}
+
+	// Cancellation ends the wait.
+	relC := acquire("c", 1, 0)
+	defer relC()
+	ctx, cancel := context.WithCancel(context.Background())
+	done = waitAsync(ctx, []string{"c"}, 1, 0)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForCapacity() after cancel error = %v, want context.Canceled", err)
+	}
+}
