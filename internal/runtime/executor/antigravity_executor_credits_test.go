@@ -1213,7 +1213,7 @@ func TestAntigravityExecutorWaitCapacity_BlocksWhileCredentialBusy(t *testing.T)
 	t.Cleanup(helps.ResetAntigravityRateLimiters)
 	exec := NewAntigravityExecutor(&config.Config{Antigravity: config.AntigravityConfig{MaxConcurrentRequests: 1}})
 	auth := &cliproxyauth.Auth{ID: "ag-wait-capacity", Provider: "antigravity"}
-	if !exec.ReserveCapacity(auth, "routed", false) {
+	if !exec.ReserveCapacity(context.Background(), auth, "routed", false) {
 		t.Fatal("ReserveCapacity() on an idle credential = false")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

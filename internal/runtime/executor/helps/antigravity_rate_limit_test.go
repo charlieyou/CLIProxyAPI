@@ -3,6 +3,7 @@ package helps
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -635,55 +636,55 @@ func TestAntigravityRateLimiter_Reserve(t *testing.T) {
 	}
 
 	// Concurrency cap 2: requests routed at the same moment take both slots before either acquires.
-	if !limiter.Reserve("conc", "r1", 2, 0, false) || !limiter.Reserve("conc", "r2", 2, 0, false) {
+	if !limiter.Reserve("conc", "r1", 0, 2, 0, false) || !limiter.Reserve("conc", "r2", 0, 2, 0, false) {
 		t.Fatal("two reservations should fit a concurrency cap of 2")
 	}
-	if limiter.Reserve("conc", "r3", 2, 0, false) {
+	if limiter.Reserve("conc", "r3", 0, 2, 0, false) {
 		t.Fatal("a third simultaneous request should be told the credential is busy")
 	}
-	if !limiter.Reserve("other", "r3", 2, 0, false) {
+	if !limiter.Reserve("other", "r3", 0, 2, 0, false) {
 		t.Fatal("another credential's reservations must not count")
 	}
 	// A forced reservation (a request already bound to this credential) always counts.
-	if !limiter.Reserve("conc", "bound", 2, 0, true) {
+	if !limiter.Reserve("conc", "bound", 0, 2, 0, true) {
 		t.Fatal("a forced reservation should be recorded past the cap")
 	}
 	limiter.ReleaseReservation("conc", "bound")
 	// r1's request turns its own reservation into its slot: still 1 in flight + r2 reserved.
 	relR1 := acquire("conc", "r1", 2, 0)
-	if limiter.Reserve("conc", "r4", 2, 0, false) {
+	if limiter.Reserve("conc", "r4", 0, 2, 0, false) {
 		t.Fatal("1 in flight + 1 reserved should fill a cap of 2")
 	}
 	// A reservation whose request never arrives stops holding its slot after the TTL.
 	clock.Advance(antigravityReservationTTL)
-	if !limiter.Reserve("conc", "r5", 2, 0, false) {
+	if !limiter.Reserve("conc", "r5", 0, 2, 0, false) {
 		t.Fatal("r2 expired, so its slot should be free")
 	}
 	// A released reservation frees its slot at once.
 	limiter.ReleaseReservation("conc", "r5")
-	if !limiter.Reserve("conc", "r6", 2, 0, false) {
+	if !limiter.Reserve("conc", "r6", 0, 2, 0, false) {
 		t.Fatal("r5 was released, so its slot should be free")
 	}
 	relR1()
 
 	// Concurrency cap 3: a request that reserved nothing must not consume anyone's
 	// reservation, or the next simultaneous request would land on a full credential.
-	if !limiter.Reserve("steal", "a", 3, 0, false) || !limiter.Reserve("steal", "b", 3, 0, false) {
+	if !limiter.Reserve("steal", "a", 0, 3, 0, false) || !limiter.Reserve("steal", "b", 0, 3, 0, false) {
 		t.Fatal("two reservations should fit a concurrency cap of 3")
 	}
 	relUnreserved := acquire("steal", "", 3, 0)
-	if limiter.Reserve("steal", "c", 3, 0, false) {
+	if limiter.Reserve("steal", "c", 0, 3, 0, false) {
 		t.Fatal("1 in flight + a and b reserved should fill a cap of 3")
 	}
 	relUnreserved()
 
 	// RPM cap 2: one request this minute plus one reservation fill it, with nothing in flight.
 	acquire("rpm", "", 0, 2)()
-	if !limiter.Reserve("rpm", "x", 0, 2, false) || limiter.Reserve("rpm", "y", 0, 2, false) {
+	if !limiter.Reserve("rpm", "x", 0, 0, 2, false) || limiter.Reserve("rpm", "y", 0, 0, 2, false) {
 		t.Fatal("1 request this minute + 1 reservation should fill an RPM cap of 2")
 	}
 	clock.Advance(time.Minute)
-	if !limiter.Reserve("rpm", "y", 0, 2, false) {
+	if !limiter.Reserve("rpm", "y", 0, 0, 2, false) {
 		t.Fatal("RPM slots should free once the window passes")
 	}
 }
@@ -705,7 +706,7 @@ func TestAntigravityRateLimiter_WaitForCapacity(t *testing.T) {
 	}
 	waitAsync := func(ctx context.Context, scopes []string, maxConcurrent, maxRPM int) chan error {
 		done := make(chan error, 1)
-		go func() { done <- limiter.WaitForCapacity(ctx, scopes, maxConcurrent, maxRPM) }()
+		go func() { done <- limiter.WaitForCapacity(ctx, 0, scopes, maxConcurrent, maxRPM) }()
 		select {
 		case err := <-done:
 			t.Fatalf("WaitForCapacity(%v) returned %v while every credential was busy", scopes, err)
@@ -716,7 +717,7 @@ func TestAntigravityRateLimiter_WaitForCapacity(t *testing.T) {
 
 	// A credential with a free slot, or no requests yet, returns at once.
 	relA := acquire("a", 1, 0)
-	if err := limiter.WaitForCapacity(context.Background(), []string{"a", "b"}, 1, 0); err != nil {
+	if err := limiter.WaitForCapacity(context.Background(), 0, []string{"a", "b"}, 1, 0); err != nil {
 		t.Fatalf("WaitForCapacity() with b idle error = %v", err)
 	}
 
@@ -728,7 +729,7 @@ func TestAntigravityRateLimiter_WaitForCapacity(t *testing.T) {
 		t.Fatalf("WaitForCapacity() after b released error = %v", err)
 	}
 	// A dropped reservation also frees a slot.
-	if !limiter.Reserve("b", "r1", 1, 0, false) {
+	if !limiter.Reserve("b", "r1", 0, 1, 0, false) {
 		t.Fatal("Reserve(b) should take b's free slot")
 	}
 	done = waitAsync(context.Background(), []string{"a", "b"}, 1, 0)
@@ -760,5 +761,146 @@ func TestAntigravityRateLimiter_WaitForCapacity(t *testing.T) {
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("WaitForCapacity() after cancel error = %v, want context.Canceled", err)
+	}
+}
+
+func TestAntigravityRateLimiter_WaitForCapacityServesTicketOrder(t *testing.T) {
+	clock := newFakeRateLimitClock(time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC))
+	limiter := NewAntigravityRateLimiter()
+	limiter.now = clock.Now
+	limiter.newTimer = clock.NewTimer
+	blocked := make(chan struct{}, 16)
+	limiter.onBlock = func() { blocked <- struct{}{} }
+	scopes := []string{"a", "b"}
+	returned := make(chan uint64, 8)
+	waitAsync := func(ctx context.Context, ticket uint64) chan error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			done <- limiter.WaitForCapacity(ctx, ticket, scopes, 1, 0)
+			returned <- ticket
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("ticket %d returned %v while every credential was busy", ticket, err)
+		case <-blocked:
+		}
+		return done
+	}
+	// waitBlocked waits for n waiters to recheck and block again, failing if
+	// one of stillWaiting returns instead.
+	waitBlocked := func(n int, stillWaiting ...uint64) {
+		t.Helper()
+		for n > 0 {
+			select {
+			case <-blocked:
+				n--
+			case ticket := <-returned:
+				if slices.Contains(stillWaiting, ticket) {
+					t.Fatalf("ticket %d returned out of turn", ticket)
+				}
+			}
+		}
+	}
+
+	relA, _ := limiter.Acquire(context.Background(), "a", 1, 0)
+	relB, _ := limiter.Acquire(context.Background(), "b", 1, 0)
+	defer relB()
+
+	// Arrival order differs from ticket order: the lowest ticket goes first.
+	ctx30, cancel30 := context.WithCancel(context.Background())
+	done30 := waitAsync(ctx30, 30)
+	done10 := waitAsync(context.Background(), 10)
+	done20 := waitAsync(context.Background(), 20)
+
+	relA()
+	if err := <-done10; err != nil {
+		t.Fatalf("ticket 10 error = %v", err)
+	}
+	waitBlocked(2, 20, 30)
+
+	// Until ticket 10 reserves, a later request cannot take its slot.
+	if limiter.Reserve("a", "late", 40, 1, 0, false) || limiter.Reserve("a", "untracked", 0, 1, 0, false) {
+		t.Fatal("Reserve() by a later request took the slot owed to ticket 10")
+	}
+	if !limiter.Reserve("a", "r10", 10, 1, 0, false) {
+		t.Fatal("Reserve() by ticket 10 = false")
+	}
+	waitBlocked(2, 20, 30)
+
+	relB()
+	if err := <-done20; err != nil {
+		t.Fatalf("ticket 20 error = %v", err)
+	}
+	waitBlocked(1, 30)
+
+	cancel30()
+	if err := <-done30; !errors.Is(err, context.Canceled) {
+		t.Fatalf("ticket 30 error = %v, want context.Canceled", err)
+	}
+
+	// Ticket 20 never reserves, so its claim on b lapses after antigravityLineHold.
+	if limiter.Reserve("b", "late", 40, 1, 0, false) {
+		t.Fatal("Reserve() by a later request took the slot owed to ticket 20")
+	}
+	clock.Advance(antigravityLineHold)
+	if !limiter.Reserve("b", "late", 40, 1, 0, false) {
+		t.Fatal("Reserve() after ticket 20's claim lapsed = false")
+	}
+}
+
+func TestAntigravityRateLimiter_WaitForCapacityLineIsPerCredential(t *testing.T) {
+	newLimiter := func() (*AntigravityRateLimiter, *fakeRateLimitClock, func(uint64, string) chan error) {
+		clock := newFakeRateLimitClock(time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC))
+		limiter := NewAntigravityRateLimiter()
+		limiter.now = clock.Now
+		limiter.newTimer = clock.NewTimer
+		blocked := make(chan struct{}, 16)
+		limiter.onBlock = func() { blocked <- struct{}{} }
+		waitAsync := func(ticket uint64, scope string) chan error {
+			done := make(chan error, 1)
+			go func() { done <- limiter.WaitForCapacity(context.Background(), ticket, []string{scope}, 1, 0) }()
+			<-blocked
+			return done
+		}
+		return limiter, clock, waitAsync
+	}
+
+	// Ticket 1 waits only on a, so it does not hold back ticket 2 on b.
+	limiter, _, waitAsync := newLimiter()
+	relA, _ := limiter.Acquire(context.Background(), "a", 1, 0)
+	relB, _ := limiter.Acquire(context.Background(), "b", 1, 0)
+	done1 := waitAsync(1, "a")
+	done2 := waitAsync(2, "b")
+	relB()
+	if err := <-done2; err != nil {
+		t.Fatalf("ticket 2 error = %v", err)
+	}
+	relA()
+	if err := <-done1; err != nil {
+		t.Fatalf("ticket 1 error = %v", err)
+	}
+
+	// Ticket 1 is let through but never reserves. Ticket 3 waits behind its
+	// claim on a, with a timer for when that claim lapses, and then goes.
+	limiter, clock, waitAsync := newLimiter()
+	relA, _ = limiter.Acquire(context.Background(), "a", 1, 0)
+	done1 = waitAsync(1, "a")
+	done3 := waitAsync(3, "a")
+	relA()
+	if err := <-done1; err != nil {
+		t.Fatalf("ticket 1 error = %v", err)
+	}
+	if d := <-clock.timerCreated; d != antigravityLineHold {
+		t.Fatalf("held-back wake timer = %v, want %v", d, antigravityLineHold)
+	}
+	select {
+	case err := <-done3:
+		t.Fatalf("ticket 3 returned %v before ticket 1's claim lapsed", err)
+	default:
+	}
+	clock.Advance(antigravityLineHold)
+	if err := <-done3; err != nil {
+		t.Fatalf("ticket 3 error = %v", err)
 	}
 }

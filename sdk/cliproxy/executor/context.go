@@ -10,6 +10,26 @@ type requireUpstreamWebsocketContextKey struct{}
 type upstreamAttemptTrackerContextKey struct{}
 type localWebsocketTurnTrackerContextKey struct{}
 type continuityWaitObserverContextKey struct{}
+type capacityWaitTicketContextKey struct{}
+
+var capacityWaitTickets atomic.Uint64
+
+// WithCapacityWaitTicket gives the request a new place in line for credential
+// capacity. Tickets increase with arrival, so executors with capacity caps can
+// hand freed slots to the longest-waiting requests first, even when a request
+// waits several times while it selects a credential.
+func WithCapacityWaitTicket(ctx context.Context) context.Context {
+	return context.WithValue(ctx, capacityWaitTicketContextKey{}, capacityWaitTickets.Add(1))
+}
+
+// CapacityWaitTicket returns the request's place in line, or 0 when it has none.
+func CapacityWaitTicket(ctx context.Context) uint64 {
+	if ctx == nil {
+		return 0
+	}
+	ticket, _ := ctx.Value(capacityWaitTicketContextKey{}).(uint64)
+	return ticket
+}
 
 // ContinuityWaitObserver notifies a downstream transport when a real continuity wait starts and ends.
 type ContinuityWaitObserver interface {

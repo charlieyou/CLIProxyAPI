@@ -593,11 +593,11 @@ func (e *AntigravityExecutor) CapacityLimited() bool {
 // ReserveCapacity reserves one of auth's concurrency and RPM slots under key for
 // a request being routed to it. Unless force is set, it reports false when auth
 // would make the request wait, letting fill-first routing move on to the next credential.
-func (e *AntigravityExecutor) ReserveCapacity(auth *cliproxyauth.Auth, key string, force bool) bool {
+func (e *AntigravityExecutor) ReserveCapacity(ctx context.Context, auth *cliproxyauth.Auth, key string, force bool) bool {
 	if !e.CapacityLimited() {
 		return true
 	}
-	return helps.AntigravityReserve(antigravityTransportScope(auth), key, e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM, force)
+	return helps.AntigravityReserve(antigravityTransportScope(auth), key, cliproxyexecutor.CapacityWaitTicket(ctx), e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM, force)
 }
 
 // WaitCapacity blocks until ReserveCapacity would accept a request, without
@@ -610,7 +610,7 @@ func (e *AntigravityExecutor) WaitCapacity(ctx context.Context, auths []*cliprox
 	for _, auth := range auths {
 		scopes = append(scopes, antigravityTransportScope(auth))
 	}
-	return helps.AntigravityWaitForCapacity(ctx, scopes, e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM)
+	return helps.AntigravityWaitForCapacity(ctx, cliproxyexecutor.CapacityWaitTicket(ctx), scopes, e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM)
 }
 
 func withAntigravityLatencyTrace(ctx context.Context, req *http.Request) *http.Request {

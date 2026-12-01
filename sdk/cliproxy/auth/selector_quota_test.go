@@ -316,7 +316,7 @@ func newCapacityTestExecutor(slots int) *capacityTestExecutor {
 
 func (e *capacityTestExecutor) CapacityLimited() bool { return e.limited }
 
-func (e *capacityTestExecutor) ReserveCapacity(auth *Auth, _ string, force bool) bool {
+func (e *capacityTestExecutor) ReserveCapacity(_ context.Context, auth *Auth, _ string, force bool) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !force && e.reserved[auth.ID] >= e.slots {

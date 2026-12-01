@@ -2454,7 +2454,7 @@ func (m *Manager) withCapacityReserver(ctx context.Context, selector Selector, a
 	opts.Metadata[cliproxyexecutor.CapacityReservationMetadataKey] = key
 	reservedID := ""
 	reserve := func(auth *Auth) bool {
-		if reporter := reporters[auth.ID]; reporter != nil && !reporter.ReserveCapacity(auth, key, false) {
+		if reporter := reporters[auth.ID]; reporter != nil && !reporter.ReserveCapacity(ctx, auth, key, false) {
 			return false
 		}
 		reservedID = auth.ID
@@ -2465,7 +2465,7 @@ func (m *Manager) withCapacityReserver(ctx context.Context, selector Selector, a
 			return
 		}
 		if reporter, ok := m.executorFor(executorKeyFromAuth(selected)).(CapacityReporter); ok && reporter.CapacityLimited() {
-			reporter.ReserveCapacity(selected, key, true)
+			reporter.ReserveCapacity(ctx, selected, key, true)
 		}
 	}
 	wait := func(ctx context.Context, busy []*Auth) error {
@@ -2587,6 +2587,8 @@ func requestAwareCredSelectionRequired(ctx context.Context, auth *Auth, clientHe
 }
 
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	// One ticket for every pick and wait keeps the request's place in line for capacity.
+	ctx = cliproxyexecutor.WithCapacityWaitTicket(ctx)
 	for {
 		auth, exec, errPick := m.pickNextLegacyOnce(ctx, provider, model, opts, tried)
 		retry, errWait := waitIfCapacityBusy(ctx, errPick)
@@ -3094,6 +3096,8 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 }
 
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	// One ticket for every pick and wait keeps the request's place in line for capacity.
+	ctx = cliproxyexecutor.WithCapacityWaitTicket(ctx)
 	for {
 		auth, exec, provider, errPick := m.pickNextMixedLegacyOnce(ctx, providers, model, opts, tried)
 		retry, errWait := waitIfCapacityBusy(ctx, errPick)

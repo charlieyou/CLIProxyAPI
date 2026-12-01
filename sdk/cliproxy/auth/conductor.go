@@ -54,10 +54,12 @@ type CapacityReporter interface {
 	// ReserveCapacity reserves a slot on auth under key for a request being routed
 	// to it. Unless force is set, it reports false, reserving nothing, when auth
 	// would make the request wait. The executor receives key in the request's
-	// CapacityReservationMetadataKey metadata.
-	ReserveCapacity(auth *Auth, key string, force bool) bool
+	// CapacityReservationMetadataKey metadata. ctx carries the request's
+	// executor.CapacityWaitTicket, if any.
+	ReserveCapacity(ctx context.Context, auth *Auth, key string, force bool) bool
 	// WaitCapacity blocks until ReserveCapacity would accept a request, without
-	// force, on at least one of auths, or until ctx is done.
+	// force, on at least one of auths, or until ctx is done. Executors may hand
+	// freed slots to requests in executor.CapacityWaitTicket order.
 	WaitCapacity(ctx context.Context, auths []*Auth) error
 }
 
