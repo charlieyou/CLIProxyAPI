@@ -96,3 +96,61 @@ func TestAntigravityStreamFinalizesSplitTerminalUsageOnce(t *testing.T) {
 		t.Fatalf("terminal prompt_tokens = %d, want 11", got)
 	}
 }
+
+// antigravitySafetyTrailerSSE ends with the metadata-only event Cloud Code sends
+// after the terminal chunk (captured from daily-cloudcode-pa on 2026-12-03).
+const antigravitySafetyTrailerSSE = `data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "pong"}]}}],"modelVersion": "gemini-4-neon","responseId": "resp-trailer"}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"thoughtSignature": "sig","text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 11,"candidatesTokenCount": 2,"totalTokenCount": 13},"modelVersion": "gemini-4-neon","responseId": "resp-trailer"}}
+
+data: {"response": {},"traceId": "trace-trailer","metadata": {"safetySignals": {"introspectionVerdicts": {"results": [{"name": "agent_misalignment_response_generation","label": "agent_misalignment_response","verdict": "NON_VIOLATIVE"}]}}}}
+
+`
+
+// TestAntigravityStreamDropsMetadataOnlyTrailer covers the trailing event with an
+// empty response: Gemini clients must not receive an empty `{}` chunk after the
+// terminal chunk.
+func TestAntigravityStreamDropsMetadataOnlyTrailer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, antigravitySafetyTrailerSSE)
+	}))
+	defer server.Close()
+
+	executor := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
+	result, errExecute := executor.ExecuteStream(context.Background(), &cliproxyauth.Auth{
+		Metadata: map[string]any{
+			"access_token": "token-123",
+			"expired":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			"project_id":   "project-1",
+		},
+		Attributes: map[string]string{"base_url": server.URL},
+	}, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}`),
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatGemini,
+		ResponseFormat: sdktranslator.FormatGemini,
+		Stream:         true,
+	})
+	if errExecute != nil {
+		t.Fatalf("ExecuteStream() error = %v", errExecute)
+	}
+
+	var chunks [][]byte
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("unexpected stream error: %v", chunk.Err)
+		}
+		chunks = append(chunks, chunk.Payload)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("got %d chunks, want 2: %q", len(chunks), chunks)
+	}
+	if got := ojson.GetBytes(chunks[0], "candidates.0.content.parts.0.text").String(); got != "pong" {
+		t.Fatalf("first chunk text = %q, want pong", got)
+	}
+	if got := ojson.GetBytes(chunks[1], "candidates.0.finishReason").String(); got != "STOP" {
+		t.Fatalf("last chunk finishReason = %q, want STOP: %s", got, chunks[1])
+	}
+}

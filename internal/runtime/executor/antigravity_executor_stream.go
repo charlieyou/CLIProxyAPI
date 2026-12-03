@@ -299,6 +299,12 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 				return
 			}
+			// Cloud Code ends each stream with {"response":{},"traceId":...,"metadata":{"safetySignals":...}}.
+			// It carries nothing for clients; translating it would emit an empty
+			// chunk (`{}` for Gemini clients) after the terminal chunk.
+			if response := ojson.GetBytes(payload, "response"); response.IsObject() && len(response.Map()) == 0 {
+				continue
+			}
 			reporter.ObserveResponseModel(payload)
 
 			if detail, ok := helps.ParseAntigravityStreamUsage(payload); ok {
