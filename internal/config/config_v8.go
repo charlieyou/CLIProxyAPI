@@ -1252,5 +1252,11 @@ func ValidateV8Config(data []byte) error {
 	if errDecode := decoder.Decode(&cfg); errDecode != nil {
 		return errDecode
 	}
-	return cfg.Models.Validate()
+	if errValidate := cfg.Models.Validate(); errValidate != nil {
+		return errValidate
+	}
+	if _, errValidate := cfg.Antigravity.EffectiveMinRequestInterval(); errValidate != nil {
+		return errValidate
+	}
+	return nil
 }

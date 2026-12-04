@@ -322,6 +322,37 @@ type AntigravityConfig struct {
 	// sliding 60-second window; additional requests wait until the window
 	// admits them. Zero or a negative value disables the cap (default).
 	MaxRPM int `yaml:"max-rpm,omitempty" json:"max-rpm,omitempty"`
+
+	// MaxRequestsPerDay caps Antigravity inference requests per credential
+	// within a sliding 24-hour window. Once a credential reaches this cap,
+	// routing skips it and requests fail fast with HTTP 429 when every
+	// eligible credential is capped. Zero or a negative value disables the
+	// cap (default).
+	MaxRequestsPerDay int `yaml:"max-requests-per-day,omitempty" json:"max-requests-per-day,omitempty"`
+
+	// MinRequestInterval enforces a minimum spacing (Go duration string,
+	// e.g. "2s" or "1500ms") between consecutive Antigravity inference
+	// request starts on the same credential. Empty, "0", or a non-positive
+	// duration disables spacing (default).
+	MinRequestInterval string `yaml:"min-request-interval,omitempty" json:"min-request-interval,omitempty"`
+}
+
+// EffectiveMinRequestInterval parses MinRequestInterval as a Go duration.
+// Empty, "0", or non-positive durations disable spacing and return 0, nil.
+// Invalid duration strings return an error.
+func (c AntigravityConfig) EffectiveMinRequestInterval() (time.Duration, error) {
+	raw := strings.TrimSpace(c.MinRequestInterval)
+	if raw == "" || raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("antigravity.min-request-interval %q is invalid: %w", raw, err)
+	}
+	if d <= 0 {
+		return 0, nil
+	}
+	return d, nil
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

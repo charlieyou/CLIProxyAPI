@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -1149,7 +1150,7 @@ func TestAntigravityExecuteStream_ConcurrencyCapReleasesAfterStreamClose(t *test
 	}
 
 	// Immediate follow-up acquisition with an already-fresh slot must succeed without blocking.
-	release3, err3 := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(auth), 1, 0)
+	release3, err3 := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(auth), helps.AntigravityRateLimits{MaxConcurrent: 1})
 	if err3 != nil {
 		t.Fatalf("immediate post-close AcquireAntigravityRateLimit() error = %v", err3)
 	}
@@ -1186,7 +1187,7 @@ func TestAntigravityExecute_TakesRateLimitSlotBeforeAccessToken(t *testing.T) {
 			t.Cleanup(helps.ResetAntigravityRateLimiters)
 			// With no access or refresh token, reading the token fails at once.
 			auth := &cliproxyauth.Auth{ID: "ag-slot-before-token-" + name, Provider: "antigravity", Metadata: map[string]any{"project_id": "proj"}}
-			release, errAcquire := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(auth), 1, 0)
+			release, errAcquire := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(auth), helps.AntigravityRateLimits{MaxConcurrent: 1})
 			if errAcquire != nil {
 				t.Fatalf("AcquireAntigravityRateLimit() error = %v", errAcquire)
 			}
@@ -1225,4 +1226,451 @@ func TestAntigravityExecutorWaitCapacity_BlocksWhileCredentialBusy(t *testing.T)
 	if err := exec.WaitCapacity(context.Background(), []*cliproxyauth.Auth{auth}); err != nil {
 		t.Fatalf("WaitCapacity() after the reservation was released: error = %v", err)
 	}
+}
+
+func TestAntigravityManager_MaxRequestsPerDayAndMinIntervalRouting(t *testing.T) {
+	newTestServer := func(t *testing.T) (*httptest.Server, *[]string, *sync.Mutex) {
+		t.Helper()
+		var mu sync.Mutex
+		var hits []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "generateContent") || strings.Contains(r.URL.Path, "streamGenerateContent") {
+				mu.Lock()
+				hits = append(hits, r.Header.Get("Authorization"))
+				mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}}`))
+		}))
+		t.Cleanup(server.Close)
+		return server, &hits, &mu
+	}
+
+	newAuth := func(t *testing.T, id, token, baseURL string) *cliproxyauth.Auth {
+		t.Helper()
+		auth := &cliproxyauth.Auth{
+			ID:         id,
+			Provider:   "antigravity",
+			Attributes: map[string]string{"base_url": baseURL},
+			Metadata: map[string]any{
+				"access_token":  token,
+				"refresh_token": "ref-" + id,
+				"project_id":    "proj-" + id,
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: "gemini-4-neon"}})
+		t.Cleanup(func() {
+			reg.UnregisterClient(auth.ID)
+			closeAntigravityAuthIdleTransports(auth)
+		})
+		return auth
+	}
+
+	req := cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatAntigravity,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+
+	t.Run("fill-first skips daily-capped credential and fails fast with 429 when all are capped", func(t *testing.T) {
+		helps.ResetAntigravityRateLimiters()
+		t.Cleanup(helps.ResetAntigravityRateLimiters)
+
+		server, hits, mu := newTestServer(t)
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{MaxRequestsPerDay: 1},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		manager.SetRetryConfig(3, 5*time.Second, 0)
+		manager.RegisterExecutor(exec)
+
+		authA := newAuth(t, "ag-daily-a", "tok-a", server.URL)
+		authB := newAuth(t, "ag-daily-b", "tok-b", server.URL)
+		if _, err := manager.Register(context.Background(), authA); err != nil {
+			t.Fatalf("Register(authA): %v", err)
+		}
+		if _, err := manager.Register(context.Background(), authB); err != nil {
+			t.Fatalf("Register(authB): %v", err)
+		}
+
+		if _, err := manager.Execute(context.Background(), []string{"antigravity"}, req, opts); err != nil {
+			t.Fatalf("first Execute() error = %v", err)
+		}
+		if _, err := manager.Execute(context.Background(), []string{"antigravity"}, req, opts); err != nil {
+			t.Fatalf("second Execute() error = %v", err)
+		}
+
+		_, errThird := manager.Execute(context.Background(), []string{"antigravity"}, req, opts)
+		if errThird == nil {
+			t.Fatal("third Execute() = nil, want 429 daily limit error")
+		}
+		var sErr statusErr
+		if !errors.As(errThird, &sErr) {
+			t.Fatalf("third Execute() error = %T (%v), want statusErr", errThird, errThird)
+		}
+		if sErr.StatusCode() != http.StatusTooManyRequests || !sErr.IsLocalDailyLimit() || !sErr.IsAvailabilityNeutral() {
+			t.Fatalf("third Execute() statusErr = %+v, want 429 localDailyLimit+availabilityNeutral", sErr)
+		}
+		if sErr.RetryAfter() == nil || *sErr.RetryAfter() <= 23*time.Hour {
+			t.Fatalf("third Execute() RetryAfter = %v, want > 23h", sErr.RetryAfter())
+		}
+
+		// ExecuteStream must also fail fast with HTTP 429 when every credential is daily-capped.
+		streamOpts := opts
+		streamOpts.Stream = true
+		_, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, req, streamOpts)
+		var streamErr statusErr
+		if !errors.As(errStream, &streamErr) || streamErr.StatusCode() != http.StatusTooManyRequests || !streamErr.IsLocalDailyLimit() {
+			t.Fatalf("capped ExecuteStream() error = %v, want 429 localDailyLimit statusErr", errStream)
+		}
+
+		mu.Lock()
+		gotHits := append([]string(nil), (*hits)...)
+		mu.Unlock()
+		if len(gotHits) != 2 || gotHits[0] != "Bearer tok-a" || gotHits[1] != "Bearer tok-b" {
+			t.Fatalf("upstream hits = %v, want [Bearer tok-a, Bearer tok-b]", gotHits)
+		}
+		// Neither credential should be cooled in Manager after hitting local daily cap.
+		for _, id := range []string{authA.ID, authB.ID} {
+			got, ok := manager.GetByID(id)
+			if !ok || !got.NextRetryAfter.IsZero() {
+				t.Fatalf("auth %s NextRetryAfter = %v, want zero (no cooldown)", id, got.NextRetryAfter)
+			}
+		}
+	})
+
+	t.Run("round-robin fails over from daily-capped credential and fails fast under default 30s retry interval", func(t *testing.T) {
+		for _, disableCooling := range []bool{false, true} {
+			name := fmt.Sprintf("disable_cooling=%t", disableCooling)
+			t.Run(name, func(t *testing.T) {
+				helps.ResetAntigravityRateLimiters()
+				t.Cleanup(helps.ResetAntigravityRateLimiters)
+
+				server, hits, mu := newTestServer(t)
+				cfg := &config.Config{
+					DisableCooling: disableCooling,
+					QuotaExceeded:  config.QuotaExceeded{AntigravityCredits: true},
+					Antigravity:    config.AntigravityConfig{MaxRequestsPerDay: 1},
+				}
+				exec := NewAntigravityExecutor(cfg)
+				manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+				manager.SetConfig(cfg)
+				manager.SetRetryConfig(3, 30*time.Second, 0)
+				manager.RegisterExecutor(exec)
+
+				authA := newAuth(t, fmt.Sprintf("ag-rr-a-%t", disableCooling), "tok-rr-a", server.URL)
+				authB := newAuth(t, fmt.Sprintf("ag-rr-b-%t", disableCooling), "tok-rr-b", server.URL)
+				if _, err := manager.Register(context.Background(), authA); err != nil {
+					t.Fatalf("Register(authA): %v", err)
+				}
+				if _, err := manager.Register(context.Background(), authB); err != nil {
+					t.Fatalf("Register(authB): %v", err)
+				}
+
+				// Pre-exhaust authA's daily budget directly in the limiter.
+				rel, errPre := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(authA), helps.AntigravityRateLimits{MaxRPD: 1})
+				if errPre != nil {
+					t.Fatalf("pre-exhaust authA error = %v", errPre)
+				}
+				rel()
+
+				// RoundRobin starts at authA, gets local daily-limit 429, and fails over to authB.
+				if _, err := manager.Execute(context.Background(), []string{"antigravity"}, req, opts); err != nil {
+					t.Fatalf("Execute() failover to authB error = %v", err)
+				}
+
+				// Now both authA and authB are daily-capped: Execute must fail fast with 429
+				// in a single round (well under 500ms, never sleeping 10s+ or spinning across
+				// retry/credits rounds) without cooling either auth.
+				var selections int
+				failOpts := opts
+				failOpts.Metadata = map[string]any{
+					cliproxyexecutor.SelectedAuthCallbackMetadataKey: func(string) { selections++ },
+				}
+				failCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer cancel()
+				_, errExhausted := manager.Execute(failCtx, []string{"antigravity"}, req, failOpts)
+				var sErr statusErr
+				if !errors.As(errExhausted, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests {
+					t.Fatalf("exhausted Execute() error = %v, want immediate 429 statusErr", errExhausted)
+				}
+				if selections != 2 {
+					t.Fatalf("exhausted Execute() auth selections = %d, want 2 (1 round across 2 credentials, no retry/credits spin)", selections)
+				}
+				mu.Lock()
+				gotHits := append([]string(nil), (*hits)...)
+				mu.Unlock()
+				if len(gotHits) != 1 || gotHits[0] != "Bearer tok-rr-b" {
+					t.Fatalf("upstream hits = %v, want [Bearer tok-rr-b]", gotHits)
+				}
+				for _, id := range []string{authA.ID, authB.ID} {
+					got, ok := manager.GetByID(id)
+					if !ok || !got.NextRetryAfter.IsZero() {
+						t.Fatalf("auth %s NextRetryAfter = %v, want zero (no cooldown)", id, got.NextRetryAfter)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("session-affinity rebind-on never returns 429 instead of 503 when bound auth is daily-capped", func(t *testing.T) {
+		helps.ResetAntigravityRateLimiters()
+		t.Cleanup(helps.ResetAntigravityRateLimiters)
+
+		server, hits, mu := newTestServer(t)
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{MaxRequestsPerDay: 1},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		selector := cliproxyauth.NewSessionAffinitySelectorWithConfig(cliproxyauth.SessionAffinityConfig{
+			Fallback: &cliproxyauth.FillFirstSelector{},
+			RebindOn: cliproxyauth.SessionAffinityRebindOnNever,
+		})
+		manager := cliproxyauth.NewManager(nil, selector, nil)
+		manager.SetConfig(cfg)
+		manager.SetRetryConfig(3, 30*time.Second, 0)
+		manager.RegisterExecutor(exec)
+
+		authA := newAuth(t, "ag-aff-a", "tok-aff-a", server.URL)
+		authB := newAuth(t, "ag-aff-b", "tok-aff-b", server.URL)
+		if _, err := manager.Register(context.Background(), authA); err != nil {
+			t.Fatalf("Register(authA): %v", err)
+		}
+		if _, err := manager.Register(context.Background(), authB); err != nil {
+			t.Fatalf("Register(authB): %v", err)
+		}
+
+		affOpts := opts
+		affOpts.Headers = http.Header{"X-Session-Id": []string{"sess-never-rebind"}}
+		// Turn 1 binds sess-never-rebind to authA and consumes its 1 daily slot.
+		if _, err := manager.Execute(context.Background(), []string{"antigravity"}, req, affOpts); err != nil {
+			t.Fatalf("turn 1 Execute() error = %v", err)
+		}
+		// Turn 2 hits bound authA's daily cap; with rebind-on: never it must fail fast with 429 (not 503).
+		failCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, errTurn2 := manager.Execute(failCtx, []string{"antigravity"}, req, affOpts)
+		var sErr statusErr
+		if !errors.As(errTurn2, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("turn 2 Execute() error = %v, want immediate 429 statusErr", errTurn2)
+		}
+		mu.Lock()
+		gotHits := append([]string(nil), (*hits)...)
+		mu.Unlock()
+		if len(gotHits) != 1 || gotHits[0] != "Bearer tok-aff-a" {
+			t.Fatalf("upstream hits = %v, want [Bearer tok-aff-a]", gotHits)
+		}
+	})
+
+	t.Run("fill-first steps down to lower priority tier when highest tier is daily-capped", func(t *testing.T) {
+		helps.ResetAntigravityRateLimiters()
+		t.Cleanup(helps.ResetAntigravityRateLimiters)
+
+		server, hits, mu := newTestServer(t)
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{MaxRequestsPerDay: 1},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		manager.SetConfig(cfg)
+		manager.SetRetryConfig(3, 30*time.Second, 0)
+		manager.RegisterExecutor(exec)
+
+		authHigh := newAuth(t, "ag-tier-high", "tok-high", server.URL)
+		authHigh.Attributes["priority"] = "10"
+		authLow := newAuth(t, "ag-tier-low", "tok-low", server.URL)
+		authLow.Attributes["priority"] = "0"
+		if _, err := manager.Register(context.Background(), authHigh); err != nil {
+			t.Fatalf("Register(authHigh): %v", err)
+		}
+		if _, err := manager.Register(context.Background(), authLow); err != nil {
+			t.Fatalf("Register(authLow): %v", err)
+		}
+
+		// First request uses priority-10 authHigh (1/1 daily).
+		if _, err := manager.Execute(context.Background(), []string{"antigravity"}, req, opts); err != nil {
+			t.Fatalf("first Execute() error = %v", err)
+		}
+		// Second request must step down to priority-0 authLow instead of failing with 429.
+		if _, err := manager.Execute(context.Background(), []string{"antigravity"}, req, opts); err != nil {
+			t.Fatalf("second Execute() stepping down to lower priority tier error = %v", err)
+		}
+		// Third request sees all tiers daily-capped and fails fast with 429.
+		failCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, errThird := manager.Execute(failCtx, []string{"antigravity"}, req, opts)
+		var sErr statusErr
+		if !errors.As(errThird, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("third Execute() error = %v, want immediate 429 statusErr", errThird)
+		}
+
+		mu.Lock()
+		gotHits := append([]string(nil), (*hits)...)
+		mu.Unlock()
+		if len(gotHits) != 2 || gotHits[0] != "Bearer tok-high" || gotHits[1] != "Bearer tok-low" {
+			t.Fatalf("upstream hits = %v, want [Bearer tok-high, Bearer tok-low]", gotHits)
+		}
+	})
+
+	t.Run("fill-first waits for short-cooling sibling instead of failing fast when another credential is daily-capped", func(t *testing.T) {
+		helps.ResetAntigravityRateLimiters()
+		t.Cleanup(helps.ResetAntigravityRateLimiters)
+
+		server, hits, mu := newTestServer(t)
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{MaxRequestsPerDay: 1},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		manager.SetConfig(cfg)
+		manager.SetRetryConfig(3, 30*time.Second, 0)
+		manager.RegisterExecutor(exec)
+
+		authCooling := newAuth(t, "ag-cool-a", "tok-cool-a", server.URL)
+		recoverAt := time.Now().Add(80 * time.Millisecond)
+		authCooling.ModelStates = map[string]*cliproxyauth.ModelState{
+			"gemini-4-neon": {
+				Status:         cliproxyauth.StatusError,
+				Unavailable:    true,
+				NextRetryAfter: recoverAt,
+				Quota: cliproxyauth.QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: recoverAt,
+				},
+				LastError: &cliproxyauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "short cooldown"},
+			},
+		}
+		authCapped := newAuth(t, "ag-cool-b", "tok-cool-b", server.URL)
+		if _, err := manager.Register(context.Background(), authCooling); err != nil {
+			t.Fatalf("Register(authCooling): %v", err)
+		}
+		if _, err := manager.Register(context.Background(), authCapped); err != nil {
+			t.Fatalf("Register(authCapped): %v", err)
+		}
+		// Pre-exhaust authCapped's daily cap.
+		rel, errPre := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(authCapped), helps.AntigravityRateLimits{MaxRPD: 1})
+		if errPre != nil {
+			t.Fatalf("pre-exhaust authCapped error = %v", errPre)
+		}
+		rel()
+
+		// authCooling leaves cooldown in ~80ms (< maxWait 30s), so Execute must wait and succeed on authCooling.
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := manager.Execute(waitCtx, []string{"antigravity"}, req, opts); err != nil {
+			t.Fatalf("Execute() with short-cooling sibling error = %v", err)
+		}
+		mu.Lock()
+		gotHits := append([]string(nil), (*hits)...)
+		mu.Unlock()
+		if len(gotHits) != 1 || gotHits[0] != "Bearer tok-cool-a" {
+			t.Fatalf("upstream hits = %v, want [Bearer tok-cool-a]", gotHits)
+		}
+	})
+
+	t.Run("fill-first preserves earlier cooldown error when sibling cooldown exceeds max-retry-interval", func(t *testing.T) {
+		helps.ResetAntigravityRateLimiters()
+		t.Cleanup(helps.ResetAntigravityRateLimiters)
+
+		server, _, _ := newTestServer(t)
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{MaxRequestsPerDay: 1},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		manager.SetConfig(cfg)
+		manager.SetRetryConfig(3, 30*time.Second, 0)
+		manager.RegisterExecutor(exec)
+
+		authCooling := newAuth(t, "ag-longcool-a", "tok-longcool-a", server.URL)
+		recoverAt := time.Now().Add(2 * time.Minute)
+		authCooling.ModelStates = map[string]*cliproxyauth.ModelState{
+			"gemini-4-neon": {
+				Status:         cliproxyauth.StatusError,
+				Unavailable:    true,
+				NextRetryAfter: recoverAt,
+				Quota: cliproxyauth.QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: recoverAt,
+				},
+				LastError: &cliproxyauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "short-ish cooldown"},
+			},
+		}
+		authCapped := newAuth(t, "ag-longcool-b", "tok-longcool-b", server.URL)
+		if _, err := manager.Register(context.Background(), authCooling); err != nil {
+			t.Fatalf("Register(authCooling): %v", err)
+		}
+		if _, err := manager.Register(context.Background(), authCapped); err != nil {
+			t.Fatalf("Register(authCapped): %v", err)
+		}
+		rel, errPre := helps.AcquireAntigravityRateLimit(context.Background(), antigravityTransportScope(authCapped), helps.AntigravityRateLimits{MaxRPD: 1})
+		if errPre != nil {
+			t.Fatalf("pre-exhaust authCapped error = %v", errPre)
+		}
+		rel()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := manager.Execute(ctx, []string{"antigravity"}, req, opts)
+		if err == nil {
+			t.Fatal("Execute() = nil, want 429")
+		}
+		var statusErr interface{ StatusCode() int }
+		if !errors.As(err, &statusErr) || statusErr.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("Execute() error = %v, want HTTP 429", err)
+		}
+		var dailyErr *helps.AntigravityDailyLimitError
+		if errors.As(err, &dailyErr) {
+			t.Fatalf("Execute() returned 24h daily limit error %v instead of earlier 2m cooldown error", err)
+		}
+	})
+
+	t.Run("fill-first spills over to second credential during min-request-interval", func(t *testing.T) {
+		helps.ResetAntigravityRateLimiters()
+		t.Cleanup(helps.ResetAntigravityRateLimiters)
+
+		server, hits, mu := newTestServer(t)
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{MinRequestInterval: "30s"},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		manager.RegisterExecutor(exec)
+
+		authA := newAuth(t, "ag-interval-a", "tok-int-a", server.URL)
+		authB := newAuth(t, "ag-interval-b", "tok-int-b", server.URL)
+		if _, err := manager.Register(context.Background(), authA); err != nil {
+			t.Fatalf("Register(authA): %v", err)
+		}
+		if _, err := manager.Register(context.Background(), authB); err != nil {
+			t.Fatalf("Register(authB): %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := manager.Execute(ctx, []string{"antigravity"}, req, opts); err != nil {
+			t.Fatalf("first Execute() error = %v", err)
+		}
+		// Immediately after authA completes, authA is inside its 30s min-request-interval,
+		// so fill-first must spill over to authB without blocking.
+		if _, err := manager.Execute(ctx, []string{"antigravity"}, req, opts); err != nil {
+			t.Fatalf("second Execute() error = %v", err)
+		}
+
+		mu.Lock()
+		gotHits := append([]string(nil), (*hits)...)
+		mu.Unlock()
+		if len(gotHits) != 2 || gotHits[0] != "Bearer tok-int-a" || gotHits[1] != "Bearer tok-int-b" {
+			t.Fatalf("upstream hits = %v, want [Bearer tok-int-a, Bearer tok-int-b]", gotHits)
+		}
+	})
 }

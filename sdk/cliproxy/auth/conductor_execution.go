@@ -295,7 +295,7 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if isRequestTerminatedError(err) || isCredentialTerminatedError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || isRequestInvalidError(err) || isSessionAffinityRetryError(err) {
+	if isRequestTerminatedError(err) || isCredentialTerminatedError(err) || isRequestStopError(err) || isLocalDailyLimitError(err) || isSchedulerRejectError(err) || isRequestInvalidError(err) || isSessionAffinityRetryError(err) {
 		return err
 	}
 	var authErr *Error
@@ -385,8 +385,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			break
 		}
 		roundAttempted := make(map[string]struct{})
+		roundDailyCapped := make(map[string]struct{})
+		roundCtx := withLocalDailyCappedAuths(ctx, roundDailyCapped)
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
-		resp, errExec := m.executeMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
+		resp, errExec := m.executeMixedOnce(roundCtx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 		}
@@ -459,7 +461,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if continuitySession.terminated || continuitySession.budgetExhausted {
 			break
 		}
-		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
+		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(roundCtx, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
 		if !shouldRetry {
 			break
 		}
@@ -662,10 +664,12 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			break
 		}
 		roundAttempted := make(map[string]struct{})
+		roundDailyCapped := make(map[string]struct{})
+		roundCtx := withLocalDailyCappedAuths(ctx, roundDailyCapped)
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
 		continuitySession.setLastStreamContext(normalized, req.Model, opts)
 		continuitySession.setLastStreamProvider("")
-		result, errStream := m.executeStreamMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, &homeRetryLimit, attempt, defaultRequestRetry)
+		result, errStream := m.executeStreamMixedOnce(roundCtx, normalized, req, roundOpts, maxRetryCredentials, &homeRetryLimit, attempt, defaultRequestRetry)
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 		}
@@ -776,7 +780,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if continuitySession.terminated || continuitySession.budgetExhausted {
 			break
 		}
-		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errStream, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)
+		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(roundCtx, opts, errStream, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)
 		if !shouldRetry {
 			break
 		}
@@ -1467,6 +1471,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				applyRequestScopedActionToResult(action, okAction, &result)
 				if okAction && !isRequestStopError(errExec) && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
+				}
+				if isLocalDailyLimitError(errExec) {
+					markLocalDailyCappedAuth(ctx, auth.ID)
 				}
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) || (isExecutorAvailabilityNeutralError(errExec) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown)) {
 					m.recordAvailabilityNeutralResult(execCtx, result)

@@ -109,6 +109,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := cfg.Routing.QuotaRefresh.Validate(); errValidate != nil {
 		return nil, fmt.Errorf("config validation failed: %w", errValidate)
 	}
+	if _, errValidate := cfg.Antigravity.EffectiveMinRequestInterval(); errValidate != nil {
+		return nil, fmt.Errorf("config validation failed: %w", errValidate)
+	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}

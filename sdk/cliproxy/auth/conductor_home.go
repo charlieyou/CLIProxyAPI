@@ -321,7 +321,7 @@ func isSessionAffinityRetryError(err error) bool {
 }
 
 func shouldReturnLastErrorOnPickFailure(homeMode bool, lastErr error, errPick error) bool {
-	if lastErr == nil || errors.Is(errPick, context.Canceled) || errors.Is(errPick, context.DeadlineExceeded) || isRequestStopError(errPick) || isSessionAffinityRetryError(errPick) {
+	if lastErr == nil || errors.Is(errPick, context.Canceled) || errors.Is(errPick, context.DeadlineExceeded) || isRequestStopError(errPick) || (isSessionAffinityRetryError(errPick) && !isLocalDailyLimitError(lastErr)) {
 		return false
 	}
 	if !homeMode {
@@ -1857,7 +1857,7 @@ func isAntigravityCreditsCapacity503(err error) bool {
 }
 
 func shouldAttemptAntigravityCreditsFallback(m *Manager, lastErr error, providers []string) bool {
-	if isRequestTerminatedError(lastErr) || isRequestStopError(lastErr) {
+	if isRequestTerminatedError(lastErr) || isRequestStopError(lastErr) || isLocalDailyLimitError(lastErr) {
 		return false
 	}
 	status := statusCodeFromError(lastErr)

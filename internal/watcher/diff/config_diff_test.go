@@ -440,6 +440,8 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 			StopOnBare429:               &oldStopOnBare429,
 			MaxConcurrentRequests:       1,
 			MaxRPM:                      10,
+			MaxRequestsPerDay:           200,
+			MinRequestInterval:          "1s",
 			ConnectionPool: config.AntigravityConnectionPoolConfig{
 				Enabled:         &oldPoolEnabled,
 				IdleConnTimeout: "30s",
@@ -479,6 +481,8 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 			StopOnBare429:               &newStopOnBare429,
 			MaxConcurrentRequests:       4,
 			MaxRPM:                      60,
+			MaxRequestsPerDay:           400,
+			MinRequestInterval:          "2s",
 			ConnectionPool: config.AntigravityConnectionPoolConfig{
 				Enabled:         &newPoolEnabled,
 				IdleConnTimeout: "10s",
@@ -541,6 +545,8 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 	expectContains(t, details, "antigravity.stop-on-bare-429: false -> true")
 	expectContains(t, details, "antigravity.max-concurrent-requests: 1 -> 4")
 	expectContains(t, details, "antigravity.max-rpm: 10 -> 60")
+	expectContains(t, details, "antigravity.max-requests-per-day: 200 -> 400")
+	expectContains(t, details, `antigravity.min-request-interval: "1s" -> "2s"`)
 	expectContains(t, details, "antigravity.connection-pool.enabled: false -> true")
 	expectContains(t, details, `antigravity.connection-pool.idle-conn-timeout: "30s" -> "10s"`)
 	expectContains(t, details, "xai.inject-x-search: false -> true")

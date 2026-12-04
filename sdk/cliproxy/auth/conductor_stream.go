@@ -841,6 +841,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				result.CredentialScope = true
 			}
 			applyRequestScopedActionToResult(action, okAction, &result)
+			if isLocalDailyLimitError(errStream) {
+				markLocalDailyCappedAuth(ctx, auth.ID)
+			}
 			m.recordStreamExecutionResult(execCtx, result, auth, ephemeralResult, isExecutorAvailabilityNeutralError(errStream) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown))
 			errStream = annotateTrustedRetryAfterForProvider(provider, errStream)
 			if okAction && !isRequestStopError(errStream) && !isTOSViolationError(errStream) && !isRequestScopedStop(action, okAction) {

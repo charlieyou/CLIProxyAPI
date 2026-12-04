@@ -1494,4 +1494,90 @@ func TestRelocateAntigravitySystemInstructionToUser(t *testing.T) {
 	if string(mediaSysOut) != string(mediaSysIn) {
 		t.Fatalf("non-text systemInstruction was modified: %s", mediaSysOut)
 	}
+
+	// Default baseline matches all 3 lines of agy's antigravity_identity block.
+	wantLines := []string{
+		"You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.",
+		"You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.",
+		"The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.",
+	}
+	if gotLines := strings.Split(DefaultAntigravitySystemInstructionBaseline, "\n"); len(gotLines) != 3 ||
+		gotLines[0] != wantLines[0] || gotLines[1] != wantLines[1] || gotLines[2] != wantLines[2] {
+		t.Fatalf("DefaultAntigravitySystemInstructionBaseline lines = %q, want %q", gotLines, wantLines)
+	}
+
+	// When caller systemInstruction already begins with the baseline followed by a newline,
+	// do not duplicate the baseline inside <system-instructions>.
+	prefixedBytes, errMarshal := marshalAntigravityJSONNoEscape(map[string]any{
+		"request": map[string]any{
+			"systemInstruction": map[string]any{
+				"role":  "user",
+				"parts": []map[string]string{{"text": DefaultAntigravitySystemInstructionBaseline + "\nYou and the user share one workspace."}},
+			},
+			"contents": []map[string]any{
+				{"role": "user", "parts": []map[string]string{{"text": "<USER_REQUEST>\nhi\n</USER_REQUEST>"}}},
+			},
+		},
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal prefixed payload: %v", errMarshal)
+	}
+	prefixedOut := RelocateAntigravitySystemInstructionToUser(prefixedBytes, "")
+	if got := ojson.GetBytes(prefixedOut, "request.systemInstruction.parts.0.text").String(); got != DefaultAntigravitySystemInstructionBaseline {
+		t.Fatalf("prefixed baseline = %q, want %q", got, DefaultAntigravitySystemInstructionBaseline)
+	}
+	if got := ojson.GetBytes(prefixedOut, "request.contents.0.parts.0.text").String(); got != "<system-instructions>\nYou and the user share one workspace.\n</system-instructions>" {
+		t.Fatalf("prefixed relocated part 0 = %q", got)
+	}
+
+	// Multi-part systemInstruction where part 0 is the baseline relocates only the extra parts.
+	multiPartBytes, errMarshal := marshalAntigravityJSONNoEscape(map[string]any{
+		"request": map[string]any{
+			"systemInstruction": map[string]any{
+				"role": "user",
+				"parts": []map[string]string{
+					{"text": DefaultAntigravitySystemInstructionBaseline},
+					{"text": "Repo instructions."},
+				},
+			},
+			"contents": []map[string]any{
+				{"role": "user", "parts": []map[string]string{{"text": "hi"}}},
+			},
+		},
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal multi-part payload: %v", errMarshal)
+	}
+	multiPartOut := RelocateAntigravitySystemInstructionToUser(multiPartBytes, "")
+	if got := ojson.GetBytes(multiPartOut, "request.contents.0.parts.0.text").String(); got != "<system-instructions>\nRepo instructions.\n</system-instructions>" {
+		t.Fatalf("multi-part relocated part 0 = %q", got)
+	}
+
+	// Leading baseline check must handle CRLF line endings without altering remaining caller text.
+	crlfBaseline := strings.ReplaceAll(DefaultAntigravitySystemInstructionBaseline, "\n", "\r\n")
+	crlfBytes, errMarshal := marshalAntigravityJSONNoEscape(map[string]any{
+		"request": map[string]any{
+			"systemInstruction": map[string]any{
+				"role":  "user",
+				"parts": []map[string]string{{"text": crlfBaseline + "\r\nLine A\r\nLine B"}},
+			},
+			"contents": []map[string]any{
+				{"role": "user", "parts": []map[string]string{{"text": "hi"}}},
+			},
+		},
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal CRLF payload: %v", errMarshal)
+	}
+	crlfOut := RelocateAntigravitySystemInstructionToUser(crlfBytes, "")
+	if got := ojson.GetBytes(crlfOut, "request.contents.0.parts.0.text").String(); got != "<system-instructions>\nLine A\r\nLine B\n</system-instructions>" {
+		t.Fatalf("CRLF relocated part 0 = %q", got)
+	}
+
+	// Leading baseline check must respect line boundaries so custom baseline "Role" does not corrupt "Roles...".
+	boundaryIn := []byte(`{"request":{"systemInstruction":{"role":"user","parts":[{"text":"Roles are assigned per team."}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+	boundaryOut := RelocateAntigravitySystemInstructionToUser(boundaryIn, "Role")
+	if got := ojson.GetBytes(boundaryOut, "request.contents.0.parts.0.text").String(); got != "<system-instructions>\nRoles are assigned per team.\n</system-instructions>" {
+		t.Fatalf("boundary relocated part 0 = %q", got)
+	}
 }

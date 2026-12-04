@@ -1739,6 +1739,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		providerSet[key] = struct{}{}
 	}
 	registryRef := registry.GetGlobalRegistry()
+	dailyCapped := localDailyCappedAuthsFromContext(ctx)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var (
@@ -1747,6 +1748,9 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 	)
 	for _, auth := range m.auths {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
+			continue
+		}
+		if _, capped := dailyCapped[auth.ID]; capped {
 			continue
 		}
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
@@ -1962,7 +1966,11 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if !isRequestRetryRoundError(err) || !m.retryAllowedForRequest(ctx, attempt, providers, model, eligibility, pinnedAuthID, defaultRequestRetry, opts.Headers) {
 		return 0, false
 	}
-	wait, found := m.closestCooldownWaitWithAttemptedForRequest(ctx, providers, model, attempt, eligibility, pinnedAuthID, defaultRequestRetry, status, attempted, opts.Headers)
+	waitCtx := ctx
+	if isLocalDailyLimitError(err) && len(attempted) > 0 && len(localDailyCappedAuthsFromContext(ctx)) == 0 {
+		waitCtx = withLocalDailyCappedAuths(ctx, attempted)
+	}
+	wait, found := m.closestCooldownWaitWithAttemptedForRequest(waitCtx, providers, model, attempt, eligibility, pinnedAuthID, defaultRequestRetry, status, attempted, opts.Headers)
 	if found {
 		if wait > 0 && (maxWait <= 0 || wait > maxWait) {
 			return 0, false
@@ -2342,6 +2350,62 @@ func (m *Manager) useSchedulerFastPath() bool {
 	return isBuiltInSelector(selector)
 }
 
+type localDailyCappedAuthsContextKey struct{}
+
+func withLocalDailyCappedAuths(ctx context.Context, capped map[string]struct{}) context.Context {
+	if capped == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, localDailyCappedAuthsContextKey{}, capped)
+}
+
+func localDailyCappedAuthsFromContext(ctx context.Context) map[string]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	capped, _ := ctx.Value(localDailyCappedAuthsContextKey{}).(map[string]struct{})
+	return capped
+}
+
+func markLocalDailyCappedAuth(ctx context.Context, authID string) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	if capped := localDailyCappedAuthsFromContext(ctx); capped != nil {
+		capped[authID] = struct{}{}
+	}
+}
+
+func retryDelayHintFromError(err error) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var cooldownErr *modelCooldownError
+	if errors.As(err, &cooldownErr) && cooldownErr != nil {
+		return cooldownErr.resetIn, true
+	}
+	if ra := retryAfterFromError(err); ra != nil {
+		return *ra, true
+	}
+	return 0, false
+}
+
+func retryAfterEarlier(candidate, current error) bool {
+	candRA, okCand := retryDelayHintFromError(candidate)
+	if !okCand {
+		return false
+	}
+	currRA, okCurr := retryDelayHintFromError(current)
+	if !okCurr {
+		return true
+	}
+	return candRA < currRA
+}
+
 type capacityReserverContextKey struct{}
 
 // capacityReserver lets fill-first claim a slot on a candidate and, when every
@@ -2350,8 +2414,9 @@ type capacityReserver struct {
 	// reserve claims a slot on auth, reporting false when auth is busy.
 	reserve func(auth *Auth) bool
 	// wait blocks until reserve may succeed on one of busy, all of which
-	// reserve rejected, or until ctx is done.
-	wait func(ctx context.Context, busy []*Auth) error
+	// reserve rejected, or until ctx is done. It returns the subset of busy
+	// credentials evaluated by the limiter alongside any wait error.
+	wait func(ctx context.Context, busy []*Auth) ([]*Auth, error)
 }
 
 // capacityReselectInterval bounds how long a request waits for capacity on the
@@ -2362,7 +2427,7 @@ const capacityReselectInterval = 5 * time.Second
 // capacityBusyError reports that every fill-first candidate was at its
 // capacity cap. The manager waits on it and then selects again.
 type capacityBusyError struct {
-	wait func(ctx context.Context) error
+	wait func(ctx context.Context) ([]*Auth, error)
 }
 
 func (e *capacityBusyError) Error() string {
@@ -2370,22 +2435,23 @@ func (e *capacityBusyError) Error() string {
 }
 
 // waitIfCapacityBusy waits when errPick reports every candidate busy, and
-// reports whether the caller should select again.
-func waitIfCapacityBusy(ctx context.Context, errPick error) (bool, error) {
+// reports whether the caller should select again along with the credentials
+// evaluated by the limiter.
+func waitIfCapacityBusy(ctx context.Context, errPick error) (bool, []*Auth, error) {
 	var busy *capacityBusyError
 	if !errors.As(errPick, &busy) {
-		return false, nil
+		return false, nil, nil
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, capacityReselectInterval)
 	defer cancel()
-	errWait := busy.wait(waitCtx)
+	waited, errWait := busy.wait(waitCtx)
 	if errCtx := ctx.Err(); errCtx != nil {
-		return false, errCtx
+		return false, waited, errCtx
 	}
 	if errWait != nil && !errors.Is(errWait, context.DeadlineExceeded) {
-		return false, errWait
+		return false, waited, errWait
 	}
-	return true, nil
+	return true, waited, nil
 }
 
 type capacityWaitDisabledKey struct{}
@@ -2468,7 +2534,7 @@ func (m *Manager) withCapacityReserver(ctx context.Context, selector Selector, a
 			reporter.ReserveCapacity(ctx, selected, key, true)
 		}
 	}
-	wait := func(ctx context.Context, busy []*Auth) error {
+	wait := func(ctx context.Context, busy []*Auth) ([]*Auth, error) {
 		// Wait only on credentials of one executor: another executor's
 		// credentials are unknown to its limiter.
 		reporter := reporters[busy[0].ID]
@@ -2478,7 +2544,7 @@ func (m *Manager) withCapacityReserver(ctx context.Context, selector Selector, a
 				same = append(same, auth)
 			}
 		}
-		return reporter.WaitCapacity(ctx, same)
+		return same, reporter.WaitCapacity(ctx, same)
 	}
 	return context.WithValue(ctx, capacityReserverContextKey{}, &capacityReserver{reserve: reserve, wait: wait}), claim
 }
@@ -2589,15 +2655,41 @@ func requestAwareCredSelectionRequired(ctx context.Context, auth *Auth, clientHe
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
 	// One ticket for every pick and wait keeps the request's place in line for capacity.
 	ctx = cliproxyexecutor.WithCapacityWaitTicket(ctx)
+	var dailyCappedErr error
 	for {
 		auth, exec, errPick := m.pickNextLegacyOnce(ctx, provider, model, opts, tried)
-		retry, errWait := waitIfCapacityBusy(ctx, errPick)
+		retry, waited, errWait := waitIfCapacityBusy(ctx, errPick)
 		if errWait != nil {
+			if isLocalDailyLimitError(errWait) && len(waited) > 0 {
+				if dailyCappedErr == nil || retryAfterEarlier(errWait, dailyCappedErr) {
+					dailyCappedErr = errWait
+				}
+				if tried == nil {
+					tried = make(map[string]struct{}, len(waited))
+				}
+				added := 0
+				for _, cappedAuth := range waited {
+					if cappedAuth != nil && cappedAuth.ID != "" {
+						if _, seen := tried[cappedAuth.ID]; !seen {
+							tried[cappedAuth.ID] = struct{}{}
+							added++
+						}
+						markLocalDailyCappedAuth(ctx, cappedAuth.ID)
+					}
+				}
+				if added > 0 {
+					continue
+				}
+			}
 			return nil, nil, errWait
 		}
-		if !retry {
-			return auth, exec, errPick
+		if retry {
+			continue
 		}
+		if errPick != nil && dailyCappedErr != nil && shouldReturnLastErrorOnPickFailure(m.HomeEnabled(), dailyCappedErr, errPick) && !retryAfterEarlier(errPick, dailyCappedErr) {
+			return nil, nil, dailyCappedErr
+		}
+		return auth, exec, errPick
 	}
 }
 
@@ -3098,15 +3190,41 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	// One ticket for every pick and wait keeps the request's place in line for capacity.
 	ctx = cliproxyexecutor.WithCapacityWaitTicket(ctx)
+	var dailyCappedErr error
 	for {
 		auth, exec, provider, errPick := m.pickNextMixedLegacyOnce(ctx, providers, model, opts, tried)
-		retry, errWait := waitIfCapacityBusy(ctx, errPick)
+		retry, waited, errWait := waitIfCapacityBusy(ctx, errPick)
 		if errWait != nil {
+			if isLocalDailyLimitError(errWait) && len(waited) > 0 {
+				if dailyCappedErr == nil || retryAfterEarlier(errWait, dailyCappedErr) {
+					dailyCappedErr = errWait
+				}
+				if tried == nil {
+					tried = make(map[string]struct{}, len(waited))
+				}
+				added := 0
+				for _, cappedAuth := range waited {
+					if cappedAuth != nil && cappedAuth.ID != "" {
+						if _, seen := tried[cappedAuth.ID]; !seen {
+							tried[cappedAuth.ID] = struct{}{}
+							added++
+						}
+						markLocalDailyCappedAuth(ctx, cappedAuth.ID)
+					}
+				}
+				if added > 0 {
+					continue
+				}
+			}
 			return nil, nil, "", errWait
 		}
-		if !retry {
-			return auth, exec, provider, errPick
+		if retry {
+			continue
 		}
+		if errPick != nil && dailyCappedErr != nil && shouldReturnLastErrorOnPickFailure(m.HomeEnabled(), dailyCappedErr, errPick) && !retryAfterEarlier(errPick, dailyCappedErr) {
+			return nil, nil, "", dailyCappedErr
+		}
+		return auth, exec, provider, errPick
 	}
 }
 

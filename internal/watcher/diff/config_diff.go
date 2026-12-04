@@ -155,6 +155,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Antigravity.MaxRPM != newCfg.Antigravity.MaxRPM {
 		changes = append(changes, fmt.Sprintf("antigravity.max-rpm: %d -> %d", oldCfg.Antigravity.MaxRPM, newCfg.Antigravity.MaxRPM))
 	}
+	if oldCfg.Antigravity.MaxRequestsPerDay != newCfg.Antigravity.MaxRequestsPerDay {
+		changes = append(changes, fmt.Sprintf("antigravity.max-requests-per-day: %d -> %d", oldCfg.Antigravity.MaxRequestsPerDay, newCfg.Antigravity.MaxRequestsPerDay))
+	}
+	if oldCfg.Antigravity.MinRequestInterval != newCfg.Antigravity.MinRequestInterval {
+		changes = append(changes, fmt.Sprintf("antigravity.min-request-interval: %q -> %q", oldCfg.Antigravity.MinRequestInterval, newCfg.Antigravity.MinRequestInterval))
+	}
 	if !reflect.DeepEqual(oldCfg.Devin.SensitiveWords, newCfg.Devin.SensitiveWords) {
 		changes = append(changes, fmt.Sprintf("devin.sensitive-words: %d -> %d", len(oldCfg.Devin.SensitiveWords), len(newCfg.Devin.SensitiveWords)))
 	}

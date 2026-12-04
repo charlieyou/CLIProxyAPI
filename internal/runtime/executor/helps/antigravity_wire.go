@@ -2598,10 +2598,46 @@ func buildAntigravityStringReplacer(replacements map[string]string) *strings.Rep
 	return strings.NewReplacer(pairs...)
 }
 
-// DefaultAntigravitySystemInstructionBaseline is the short, non-conflicting
-// Antigravity identity preamble sent in request.systemInstruction when
-// antigravity.move-system-instruction-to-user is enabled.
-const DefaultAntigravitySystemInstructionBaseline = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding."
+// DefaultAntigravitySystemInstructionBaseline is the exact 3-line Antigravity
+// identity preamble from agy's identity.tmpl (LINT.IfChange(antigravity_identity)),
+// sent in request.systemInstruction when antigravity.move-system-instruction-to-user
+// is enabled.
+const DefaultAntigravitySystemInstructionBaseline = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\n" +
+	"You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.\n" +
+	"The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags."
+
+func trimLeadingAntigravityBaseline(callerText, baseText string) string {
+	if baseText == "" {
+		return callerText
+	}
+	if callerText == baseText {
+		return ""
+	}
+	normalizedCaller := strings.ReplaceAll(callerText, "\r\n", "\n")
+	normalizedBase := strings.ReplaceAll(baseText, "\r\n", "\n")
+	if normalizedCaller == normalizedBase {
+		return ""
+	}
+	if !strings.HasPrefix(normalizedCaller, normalizedBase) {
+		return callerText
+	}
+	idx := 0
+	for bIdx := 0; bIdx < len(normalizedBase); bIdx++ {
+		if normalizedBase[bIdx] == '\n' && idx+1 < len(callerText) && callerText[idx] == '\r' && callerText[idx+1] == '\n' {
+			idx += 2
+			continue
+		}
+		idx++
+	}
+	trimmedRest := strings.TrimLeft(callerText[idx:], " \t")
+	if len(trimmedRest) == 0 {
+		return ""
+	}
+	if trimmedRest[0] == '\n' || trimmedRest[0] == '\r' {
+		return strings.TrimSpace(trimmedRest)
+	}
+	return callerText
+}
 
 // RelocateAntigravitySystemInstructionToUser moves caller systemInstruction text
 // into the first non-functionResponse user turn in request.contents (wrapped in
@@ -2674,7 +2710,8 @@ func RelocateAntigravitySystemInstructionToUser(payload []byte, baseline string)
 		return updated
 	}
 
-	if callerText == "" || callerText == baseText {
+	callerText = trimLeadingAntigravityBaseline(callerText, baseText)
+	if callerText == "" {
 		return setBaseline(payload)
 	}
 

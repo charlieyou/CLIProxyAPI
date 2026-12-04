@@ -1402,6 +1402,11 @@ type statusErr struct {
 	// without cooling the credential.
 	requestStop         bool
 	availabilityNeutral bool
+	// localDailyLimit marks a locally enforced per-credential sliding 24-hour
+	// cap (such as Antigravity max-requests-per-day) so Manager skips capped
+	// credentials across priority tiers and fails fast without retry-round sleeps
+	// or credits fallback while still waiting for short-cooling siblings.
+	localDailyLimit bool
 	// verbatimBody is set only by the Antigravity executor: the fork's agy
 	// build forwarded upstream error JSON to clients byte for byte.
 	verbatimBody bool
@@ -1420,6 +1425,7 @@ func (e statusErr) IsRequestScoped() bool       { return e.requestScoped }
 func (e statusErr) IsCredentialScoped() bool    { return e.credentialScoped }
 func (e statusErr) IsRequestStop() bool         { return e.requestStop }
 func (e statusErr) IsAvailabilityNeutral() bool { return e.availabilityNeutral }
+func (e statusErr) IsLocalDailyLimit() bool     { return e.localDailyLimit }
 func (e statusErr) PreservesErrorBody() bool    { return e.verbatimBody }
 
 // LogDiagnostic lets upstream failure logs explain a sanitized client message.

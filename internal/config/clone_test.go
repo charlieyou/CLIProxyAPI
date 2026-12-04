@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"gopkg.in/yaml.v3"
@@ -602,8 +603,8 @@ func TestParseConfigBytes_AntigravityStopOnBare429(t *testing.T) {
 
 func TestParseConfigBytes_AntigravityRateLimits(t *testing.T) {
 	for name, raw := range map[string]string{
-		"legacy": "antigravity:\n  max-concurrent-requests: 2\n  max-rpm: 30\n",
-		"v8":     "config-version: 8\noauth:\n  providers:\n    antigravity:\n      max-concurrent-requests: 2\n      max-rpm: 30\n",
+		"legacy": "antigravity:\n  max-concurrent-requests: 2\n  max-rpm: 30\n  max-requests-per-day: 400\n  min-request-interval: \" 2500ms \"\n",
+		"v8":     "config-version: 8\noauth:\n  providers:\n    antigravity:\n      max-concurrent-requests: 2\n      max-rpm: 30\n      max-requests-per-day: 400\n      min-request-interval: \" 2500ms \"\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if name == "v8" {
@@ -615,12 +616,22 @@ func TestParseConfigBytes_AntigravityRateLimits(t *testing.T) {
 			if errParse != nil {
 				t.Fatalf("ParseConfigBytes() error = %v", errParse)
 			}
-			if cfg.Antigravity.MaxConcurrentRequests != 2 || cfg.Antigravity.MaxRPM != 30 {
-				t.Fatalf("Antigravity rate limits = (%d, %d), want (2, 30)", cfg.Antigravity.MaxConcurrentRequests, cfg.Antigravity.MaxRPM)
+			if cfg.Antigravity.MaxConcurrentRequests != 2 || cfg.Antigravity.MaxRPM != 30 ||
+				cfg.Antigravity.MaxRequestsPerDay != 400 || cfg.Antigravity.MinRequestInterval != "2500ms" {
+				t.Fatalf("Antigravity rate limits = (%d, %d, %d, %q), want (2, 30, 400, \"2500ms\")",
+					cfg.Antigravity.MaxConcurrentRequests, cfg.Antigravity.MaxRPM,
+					cfg.Antigravity.MaxRequestsPerDay, cfg.Antigravity.MinRequestInterval)
+			}
+			minInterval, errInterval := cfg.Antigravity.EffectiveMinRequestInterval()
+			if errInterval != nil || minInterval != 2500*time.Millisecond {
+				t.Fatalf("EffectiveMinRequestInterval() = (%v, %v), want (2.5s, nil)", minInterval, errInterval)
 			}
 			cloned := cfg.CloneForRuntime()
-			if cloned.Antigravity.MaxConcurrentRequests != 2 || cloned.Antigravity.MaxRPM != 30 {
-				t.Fatalf("cloned Antigravity rate limits = (%d, %d), want (2, 30)", cloned.Antigravity.MaxConcurrentRequests, cloned.Antigravity.MaxRPM)
+			if cloned.Antigravity.MaxConcurrentRequests != 2 || cloned.Antigravity.MaxRPM != 30 ||
+				cloned.Antigravity.MaxRequestsPerDay != 400 || cloned.Antigravity.MinRequestInterval != "2500ms" {
+				t.Fatalf("cloned Antigravity rate limits = (%d, %d, %d, %q), want (2, 30, 400, \"2500ms\")",
+					cloned.Antigravity.MaxConcurrentRequests, cloned.Antigravity.MaxRPM,
+					cloned.Antigravity.MaxRequestsPerDay, cloned.Antigravity.MinRequestInterval)
 			}
 		})
 	}
@@ -629,7 +640,39 @@ func TestParseConfigBytes_AntigravityRateLimits(t *testing.T) {
 	if errParse != nil {
 		t.Fatalf("ParseConfigBytes() error = %v", errParse)
 	}
-	if cfg.Antigravity.MaxConcurrentRequests != 0 || cfg.Antigravity.MaxRPM != 0 {
-		t.Fatalf("default Antigravity rate limits = (%d, %d), want disabled (0, 0)", cfg.Antigravity.MaxConcurrentRequests, cfg.Antigravity.MaxRPM)
+	if cfg.Antigravity.MaxConcurrentRequests != 0 || cfg.Antigravity.MaxRPM != 0 ||
+		cfg.Antigravity.MaxRequestsPerDay != 0 || cfg.Antigravity.MinRequestInterval != "" {
+		t.Fatalf("default Antigravity rate limits = (%d, %d, %d, %q), want disabled",
+			cfg.Antigravity.MaxConcurrentRequests, cfg.Antigravity.MaxRPM,
+			cfg.Antigravity.MaxRequestsPerDay, cfg.Antigravity.MinRequestInterval)
+	}
+	if d, errInterval := cfg.Antigravity.EffectiveMinRequestInterval(); errInterval != nil || d != 0 {
+		t.Fatalf("default EffectiveMinRequestInterval() = (%v, %v), want (0, nil)", d, errInterval)
+	}
+
+	for _, disabledVal := range []string{"0", "0s", "-1s"} {
+		disabledCfg, errDisabled := ParseConfigBytes([]byte("antigravity:\n  min-request-interval: " + disabledVal + "\n"))
+		if errDisabled != nil {
+			t.Fatalf("ParseConfigBytes(min-request-interval=%s) error = %v", disabledVal, errDisabled)
+		}
+		if d, errInterval := disabledCfg.Antigravity.EffectiveMinRequestInterval(); errInterval != nil || d != 0 {
+			t.Fatalf("EffectiveMinRequestInterval(%q) = (%v, %v), want (0, nil)", disabledVal, d, errInterval)
+		}
+	}
+
+	for name, invalidRaw := range map[string]string{
+		"legacy": "antigravity:\n  min-request-interval: \"2x\"\n",
+		"v8":     "config-version: 8\noauth:\n  providers:\n    antigravity:\n      min-request-interval: \"not-a-duration\"\n",
+	} {
+		t.Run("invalid_"+name, func(t *testing.T) {
+			if name == "v8" {
+				if errValidate := ValidateV8Config([]byte(invalidRaw)); errValidate == nil {
+					t.Fatal("ValidateV8Config() = nil, want error for invalid min-request-interval")
+				}
+			}
+			if _, errInvalid := ParseConfigBytes([]byte(invalidRaw)); errInvalid == nil {
+				t.Fatal("ParseConfigBytes() = nil, want error for invalid min-request-interval")
+			}
+		})
 	}
 }

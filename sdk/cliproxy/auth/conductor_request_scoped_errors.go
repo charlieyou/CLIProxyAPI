@@ -73,6 +73,17 @@ func isExecutorAvailabilityNeutralError(err error) bool {
 	return errors.As(err, &checker) && checker != nil && checker.IsAvailabilityNeutral()
 }
 
+func isLocalDailyLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type localDailyLimitChecker interface {
+		IsLocalDailyLimit() bool
+	}
+	var checker localDailyLimitChecker
+	return errors.As(err, &checker) && checker != nil && checker.IsLocalDailyLimit()
+}
+
 func isRequestStopError(err error) bool {
 	if err == nil {
 		return false

@@ -480,13 +480,14 @@ func NormalizeSensitivePatternsReplace(in []SensitivePatternRule) []SensitivePat
 	return out
 }
 
-// SanitizeAntigravity normalizes Antigravity sensitive-word settings.
+// SanitizeAntigravity normalizes Antigravity settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
 		return
 	}
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)
+	cfg.Antigravity.MinRequestInterval = strings.TrimSpace(cfg.Antigravity.MinRequestInterval)
 }
 
 // SanitizeDevin normalizes Devin sensitive-word settings.

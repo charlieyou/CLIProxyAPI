@@ -3,6 +3,7 @@ package helps
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 const (
 	rpmWindow                      = time.Minute
+	dailyWindow                    = 24 * time.Hour
 	antigravityRateLimiterCapacity = 512
 	// antigravityReservationTTL bounds how long a routing reservation holds a slot
 	// for a request that never reaches Acquire, such as one that failed while preparing.
@@ -27,22 +29,56 @@ var (
 	defaultAntigravityRateLimiter = NewAntigravityRateLimiter()
 )
 
-// AntigravityRateLimiter enforces per-credential concurrency and sliding-window
-// RPM limits. Its zero value is ready for use with default settings.
+// AntigravityRateLimits bundles per-credential Antigravity throttling caps.
+// Any non-positive field disables that individual cap.
+type AntigravityRateLimits struct {
+	MaxConcurrent      int
+	MaxRPM             int
+	MaxRPD             int
+	MinRequestInterval time.Duration
+}
+
+// Enabled reports whether at least one rate limit cap is active.
+func (r AntigravityRateLimits) Enabled() bool {
+	return r.MaxConcurrent > 0 || r.MaxRPM > 0 || r.MaxRPD > 0 || r.MinRequestInterval > 0
+}
+
+// AntigravityDailyLimitError reports that a credential (or every eligible
+// credential) has reached its sliding 24-hour max-requests-per-day cap.
+type AntigravityDailyLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *AntigravityDailyLimitError) Error() string {
+	if e == nil || e.RetryAfter <= 0 {
+		return "antigravity daily request limit reached"
+	}
+	display := e.RetryAfter.Round(time.Second)
+	if display <= 0 {
+		display = e.RetryAfter
+	}
+	return fmt.Sprintf("antigravity daily request limit reached; retry after %s", display)
+}
+
+// AntigravityRateLimiter enforces per-credential concurrency, sliding-window
+// RPM/daily request limits, and minimum inter-request spacing. Its zero value
+// is ready for use with default settings.
 type AntigravityRateLimiter struct {
-	mu       sync.Mutex
-	entries  map[string]*antigravityRateEntry
-	capacity int
-	window   time.Duration
-	now      func() time.Time
-	newTimer func(time.Duration) (<-chan time.Time, func())
-	onBlock  func()
+	mu        sync.Mutex
+	entries   map[string]*antigravityRateEntry
+	capacity  int
+	window    time.Duration
+	dayWindow time.Duration
+	now       func() time.Time
+	newTimer  func(time.Duration) (<-chan time.Time, func())
+	onBlock   func()
 	// line holds WaitForCapacity callers by ticket, so freed slots go to the
 	// longest-waiting callers first. Guarded by mu.
 	line map[uint64]*antigravityLineEntry
 
-	// changed is closed, and then cleared, whenever any credential frees a slot
-	// or drops a claim, waking WaitForCapacity callers.
+	// changed is closed, and then cleared, whenever any credential frees a slot,
+	// drops a claim, records an acquisition affecting spacing, or exhausts its daily cap,
+	// waking WaitForCapacity callers.
 	changedMu sync.Mutex
 	changed   chan struct{}
 }
@@ -56,46 +92,48 @@ type antigravityLineEntry struct {
 }
 
 type antigravityRateEntry struct {
-	mu         sync.Mutex
-	inFlight   int
-	pending    int
-	timestamps []time.Time
-	notify     chan struct{}
+	mu              sync.Mutex
+	inFlight        int
+	pending         int
+	timestamps      []time.Time
+	dailyTimestamps []time.Time
+	lastAcquired    time.Time
+	notify          chan struct{}
 	// reservations maps each routing reservation's key to its expiry.
 	reservations map[string]time.Time
 }
 
 // NewAntigravityRateLimiter returns an AntigravityRateLimiter with the default
-// 60-second sliding RPM window and bounded per-credential map capacity.
+// 60-second RPM window, 24-hour daily window, and bounded per-credential map capacity.
 func NewAntigravityRateLimiter() *AntigravityRateLimiter {
 	return &AntigravityRateLimiter{
-		entries:  make(map[string]*antigravityRateEntry),
-		capacity: antigravityRateLimiterCapacity,
-		window:   rpmWindow,
+		entries:   make(map[string]*antigravityRateEntry),
+		capacity:  antigravityRateLimiterCapacity,
+		window:    rpmWindow,
+		dayWindow: dailyWindow,
 	}
 }
 
-// AcquireAntigravityRateLimit enforces the per-credential concurrency and RPM
-// caps on the package-level limiter. When credScope is empty or both limits are
-// <= 0, it returns a no-op release function immediately without locking or
-// allocating.
-func AcquireAntigravityRateLimit(ctx context.Context, credScope string, maxConcurrent, maxRPM int) (release func(), err error) {
-	if credScope == "" || (maxConcurrent <= 0 && maxRPM <= 0) {
+// AcquireAntigravityRateLimit enforces the per-credential limits on the
+// package-level limiter. When credScope is empty or no limit is enabled, it
+// returns a no-op release function immediately without locking or allocating.
+func AcquireAntigravityRateLimit(ctx context.Context, credScope string, limits AntigravityRateLimits) (release func(), err error) {
+	if credScope == "" || !limits.Enabled() {
 		return noopRateLimitRelease, nil
 	}
-	return defaultAntigravityRateLimiter.Acquire(ctx, credScope, maxConcurrent, maxRPM)
+	return defaultAntigravityRateLimiter.Acquire(ctx, credScope, limits)
 }
 
 // AntigravityReserve reserves a slot for credScope on the package-level limiter.
 // See AntigravityRateLimiter.Reserve.
-func AntigravityReserve(credScope, key string, ticket uint64, maxConcurrent, maxRPM int, force bool) bool {
-	return defaultAntigravityRateLimiter.Reserve(credScope, key, ticket, maxConcurrent, maxRPM, force)
+func AntigravityReserve(credScope, key string, ticket uint64, limits AntigravityRateLimits, force bool) bool {
+	return defaultAntigravityRateLimiter.Reserve(credScope, key, ticket, limits, force)
 }
 
 // AntigravityWaitForCapacity waits on the package-level limiter until ticket
 // may reserve on one of credScopes. See AntigravityRateLimiter.WaitForCapacity.
-func AntigravityWaitForCapacity(ctx context.Context, ticket uint64, credScopes []string, maxConcurrent, maxRPM int) error {
-	return defaultAntigravityRateLimiter.WaitForCapacity(ctx, ticket, credScopes, maxConcurrent, maxRPM)
+func AntigravityWaitForCapacity(ctx context.Context, ticket uint64, credScopes []string, limits AntigravityRateLimits) error {
+	return defaultAntigravityRateLimiter.WaitForCapacity(ctx, ticket, credScopes, limits)
 }
 
 // ReleaseAntigravityReservation drops the reservation key holds on credScope,
@@ -119,22 +157,23 @@ func WithAntigravityReservation(ctx context.Context, key string) context.Context
 // until that request calls Acquire with the same key, calls ReleaseReservation,
 // or antigravityReservationTTL passes. Requests routed at the same moment then
 // see the slot as taken. Unless force is set, it reports false, reserving
-// nothing, when the credential's in-flight, waiting, and reserved requests
-// leave no slot beyond those owed to WaitForCapacity callers ahead of ticket in
-// line (see WaitForCapacity). A reservation takes ticket out of the line.
-// Reservations only steer routing: Acquire never waits for them.
-func (l *AntigravityRateLimiter) Reserve(credScope, key string, ticket uint64, maxConcurrent, maxRPM int, force bool) bool {
-	if l == nil || credScope == "" || key == "" || (maxConcurrent <= 0 && maxRPM <= 0) {
+// nothing, when the credential's in-flight, waiting, and reserved requests (or
+// active inter-request spacing or daily cap) leave no slot beyond those owed to
+// WaitForCapacity callers ahead of ticket in line (see WaitForCapacity). A
+// reservation takes ticket out of the line. Reservations only steer routing:
+// Acquire never waits for them.
+func (l *AntigravityRateLimiter) Reserve(credScope, key string, ticket uint64, limits AntigravityRateLimits, force bool) bool {
+	if l == nil || credScope == "" || key == "" || !limits.Enabled() {
 		return true
 	}
 	l.mu.Lock()
 	now := l.currentTime()
-	entry := l.entryLocked(credScope)
+	entry := l.entryLocked(credScope, limits.MinRequestInterval)
 	ahead, _ := l.aheadInLineLocked(now, ticket, credScope)
 	entry.mu.Lock()
 	l.mu.Unlock()
 
-	if !force && entry.freeSlotsLocked(now, l.rpmWindow(), maxConcurrent, maxRPM) <= ahead {
+	if !force && entry.freeSlotsLocked(now, l.rpmWindow(), l.dailyWindow(), limits) <= ahead {
 		entry.mu.Unlock()
 		return false
 	}
@@ -165,9 +204,12 @@ func (l *AntigravityRateLimiter) ReleaseReservation(credScope, key string) {
 }
 
 // WaitForCapacity blocks until Reserve would accept a request, without force,
-// for ticket on at least one of credScopes, or until ctx is done. Routing uses
-// it to queue a request on every eligible credential at once and take whichever
-// frees a slot first, instead of queueing behind one credential in Acquire.
+// for ticket on at least one of credScopes, or until ctx is done. When every
+// scope in credScopes has reached limits.MaxRPD, it leaves the line and returns
+// *AntigravityDailyLimitError immediately instead of waiting for a 24h reset.
+// Routing uses it to queue a request on every eligible credential at once and
+// take whichever frees a slot first, instead of queueing behind one credential
+// in Acquire.
 //
 // Callers wait in line by ticket, lowest first. A caller keeps its place after
 // WaitForCapacity returns or its ctx deadline passes, until Reserve succeeds for
@@ -175,8 +217,8 @@ func (l *AntigravityRateLimiter) ReleaseReservation(credScope, key string) {
 // slot it was let through for or slip in while it selects again. Waiting again
 // with the same ticket keeps the same place. Ticket 0 has no place in line and
 // goes behind every caller in it.
-func (l *AntigravityRateLimiter) WaitForCapacity(ctx context.Context, ticket uint64, credScopes []string, maxConcurrent, maxRPM int) error {
-	if l == nil || len(credScopes) == 0 || (maxConcurrent <= 0 && maxRPM <= 0) {
+func (l *AntigravityRateLimiter) WaitForCapacity(ctx context.Context, ticket uint64, credScopes []string, limits AntigravityRateLimits) error {
+	if l == nil || len(credScopes) == 0 || !limits.Enabled() {
 		return nil
 	}
 	if ctx == nil {
@@ -209,10 +251,14 @@ func (l *AntigravityRateLimiter) WaitForCapacity(ctx context.Context, ticket uin
 		// the wait still wakes this caller.
 		changed := l.changedSignal()
 		now := l.currentTime()
-		wake, free := l.nextCapacityChange(now, ticket, credScopes, maxConcurrent, maxRPM)
+		wake, free, dailyErr := l.nextCapacityChange(now, ticket, credScopes, limits)
 		if free {
 			l.holdPlace(ticket, now)
 			return nil
+		}
+		if dailyErr != nil {
+			l.leaveLine(ticket)
+			return dailyErr
 		}
 		var timerCh <-chan time.Time
 		stopTimer := func() {}
@@ -285,17 +331,22 @@ func (l *AntigravityRateLimiter) aheadInLineLocked(now time.Time, ticket uint64,
 
 // nextCapacityChange reports whether ticket's caller can reserve on any of
 // credScopes, which needs more free slots on a credential than callers ahead of
-// it in line for that credential. When none can, it also returns the earliest
-// time an RPM timestamp or a reservation expires on a full credential, or a
-// caller ahead on a credential with free slots may have lost its place (zero
-// when only a release or a caller leaving the line can free a slot).
-func (l *AntigravityRateLimiter) nextCapacityChange(now time.Time, ticket uint64, credScopes []string, maxConcurrent, maxRPM int) (wake time.Time, free bool) {
+// it in line for that credential. When every scope has reached limits.MaxRPD,
+// it returns an AntigravityDailyLimitError with the earliest retry-after across
+// those scopes. Otherwise, when none can reserve now, it returns the earliest
+// time a rate window, inter-request spacing, or reservation expires on a full
+// credential, or a caller ahead on a credential with free slots may have lost
+// its place (zero when only a release or a caller leaving the line can free a slot).
+func (l *AntigravityRateLimiter) nextCapacityChange(now time.Time, ticket uint64, credScopes []string, limits AntigravityRateLimits) (wake time.Time, free bool, dailyErr *AntigravityDailyLimitError) {
 	window := l.rpmWindow()
+	dayWindow := l.dailyWindow()
 	earliest := func(t time.Time) {
 		if wake.IsZero() || t.Before(wake) {
 			wake = t
 		}
 	}
+	allDailyExhausted := limits.MaxRPD > 0 && len(credScopes) > 0
+	var earliestDailyReset time.Time
 	for _, scope := range credScopes {
 		l.mu.Lock()
 		entry := l.entries[scope]
@@ -305,10 +356,20 @@ func (l *AntigravityRateLimiter) nextCapacityChange(now time.Time, ticket uint64
 			entry = newAntigravityRateEntry()
 		}
 		entry.mu.Lock()
-		slots := entry.freeSlotsLocked(now, window, maxConcurrent, maxRPM)
+		slots := entry.freeSlotsLocked(now, window, dayWindow, limits)
 		if slots > ahead {
 			entry.mu.Unlock()
-			return time.Time{}, true
+			return time.Time{}, true, nil
+		}
+		dailyExhausted := limits.MaxRPD > 0 && len(entry.dailyTimestamps) >= limits.MaxRPD
+		if dailyExhausted {
+			expireIdx := len(entry.dailyTimestamps) - limits.MaxRPD
+			resetAt := entry.dailyTimestamps[expireIdx].Add(dayWindow)
+			if earliestDailyReset.IsZero() || resetAt.Before(earliestDailyReset) {
+				earliestDailyReset = resetAt
+			}
+		} else {
+			allDailyExhausted = false
 		}
 		if slots > 0 {
 			// Held back by callers ahead. One still waiting is about to be let
@@ -319,16 +380,48 @@ func (l *AntigravityRateLimiter) nextCapacityChange(now time.Time, ticket uint64
 			earliest(lapse)
 		}
 		if slots == 0 {
-			if maxRPM > 0 && len(entry.timestamps) > 0 {
-				earliest(entry.timestamps[0].Add(window))
+			var scopeFloor time.Time
+			raiseFloor := func(t time.Time) {
+				if t.After(now) && t.After(scopeFloor) {
+					scopeFloor = t
+				}
 			}
-			for _, expiry := range entry.reservations {
-				earliest(expiry)
+			if limits.MaxRPM > 0 && len(entry.timestamps) >= limits.MaxRPM {
+				expireIdx := len(entry.timestamps) - limits.MaxRPM
+				raiseFloor(entry.timestamps[expireIdx].Add(window))
+			}
+			if dailyExhausted {
+				expireIdx := len(entry.dailyTimestamps) - limits.MaxRPD
+				raiseFloor(entry.dailyTimestamps[expireIdx].Add(dayWindow))
+			}
+			if limits.MinRequestInterval > 0 && !entry.lastAcquired.IsZero() {
+				raiseFloor(entry.lastAcquired.Add(limits.MinRequestInterval))
+			}
+			if !scopeFloor.IsZero() {
+				earliest(scopeFloor)
+			} else {
+				claimed := entry.pending + len(entry.reservations)
+				if limits.MaxRPM > 0 && len(entry.timestamps) > 0 && len(entry.timestamps)+claimed >= limits.MaxRPM {
+					earliest(entry.timestamps[0].Add(window))
+				}
+				if limits.MaxRPD > 0 && len(entry.dailyTimestamps) > 0 && len(entry.dailyTimestamps)+claimed >= limits.MaxRPD {
+					earliest(entry.dailyTimestamps[0].Add(dayWindow))
+				}
+				for _, expiry := range entry.reservations {
+					earliest(expiry)
+				}
 			}
 		}
 		entry.mu.Unlock()
 	}
-	return wake, false
+	if allDailyExhausted {
+		retryAfter := earliestDailyReset.Sub(now)
+		if retryAfter < 0 {
+			retryAfter = 0
+		}
+		return time.Time{}, false, &AntigravityDailyLimitError{RetryAfter: retryAfter}
+	}
+	return wake, false, nil
 }
 
 func (l *AntigravityRateLimiter) changedSignal() <-chan struct{} {
@@ -372,11 +465,12 @@ func (l *AntigravityRateLimiter) Reset() {
 	l.mu.Unlock()
 }
 
-// Acquire waits until both maxConcurrent (if > 0) and maxRPM (if > 0) allow a
-// new request for credScope, or until ctx is done. Callers must invoke the
-// returned release function once the request completes.
-func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, maxConcurrent, maxRPM int) (release func(), err error) {
-	if l == nil || credScope == "" || (maxConcurrent <= 0 && maxRPM <= 0) {
+// Acquire waits until concurrency, RPM, and inter-request spacing caps allow a
+// new request for credScope, or until ctx is done. If limits.MaxRPD is reached,
+// Acquire fails fast with *AntigravityDailyLimitError without sleeping. Callers
+// must invoke the returned release function once the request completes.
+func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, limits AntigravityRateLimits) (release func(), err error) {
+	if l == nil || credScope == "" || !limits.Enabled() {
 		return noopRateLimitRelease, nil
 	}
 	if ctx == nil {
@@ -387,8 +481,9 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 	}
 
 	key, _ := ctx.Value(antigravityReservationKey{}).(string)
-	entry := l.acquireEntry(credScope, key)
+	entry := l.acquireEntry(credScope, key, limits.MinRequestInterval)
 	window := l.rpmWindow()
+	dayWindow := l.dailyWindow()
 
 	for {
 		if errCtx := ctx.Err(); errCtx != nil {
@@ -398,18 +493,47 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 
 		entry.mu.Lock()
 		now := l.currentTime()
-		entry.pruneTimestampsLocked(now, window)
+		entry.timestamps = pruneWindowLocked(entry.timestamps, now, window)
+		entry.dailyTimestamps = pruneWindowLocked(entry.dailyTimestamps, now, dayWindow)
 
-		concurrencyBlocked := maxConcurrent > 0 && entry.inFlight >= maxConcurrent
-		rpmBlocked := maxRPM > 0 && len(entry.timestamps) >= maxRPM
+		if limits.MaxRPD > 0 && len(entry.dailyTimestamps) >= limits.MaxRPD {
+			expireIdx := len(entry.dailyTimestamps) - limits.MaxRPD
+			retryAfter := entry.dailyTimestamps[expireIdx].Add(dayWindow).Sub(now)
+			if retryAfter < 0 {
+				retryAfter = 0
+			}
+			entry.mu.Unlock()
+			l.abandon(entry)
+			return nil, &AntigravityDailyLimitError{RetryAfter: retryAfter}
+		}
 
-		if !concurrencyBlocked && !rpmBlocked {
+		concurrencyBlocked := limits.MaxConcurrent > 0 && entry.inFlight >= limits.MaxConcurrent
+		rpmBlocked := limits.MaxRPM > 0 && len(entry.timestamps) >= limits.MaxRPM
+		var intervalWait time.Duration
+		intervalBlocked := false
+		if limits.MinRequestInterval > 0 && !entry.lastAcquired.IsZero() {
+			if wait := entry.lastAcquired.Add(limits.MinRequestInterval).Sub(now); wait > 0 {
+				intervalBlocked = true
+				intervalWait = wait
+			}
+		}
+
+		if !concurrencyBlocked && !rpmBlocked && !intervalBlocked {
 			entry.pending--
-			if maxRPM > 0 {
+			if limits.MaxRPM > 0 {
 				entry.timestamps = append(entry.timestamps, now)
 			}
+			dailyHit := false
+			if limits.MaxRPD > 0 {
+				entry.dailyTimestamps = append(entry.dailyTimestamps, now)
+				dailyHit = len(entry.dailyTimestamps) >= limits.MaxRPD
+				if dailyHit {
+					entry.broadcastLocked()
+				}
+			}
+			entry.lastAcquired = now
 			var rel func()
-			if maxConcurrent > 0 {
+			if limits.MaxConcurrent > 0 {
 				entry.inFlight++
 				var once sync.Once
 				rel = func() {
@@ -422,18 +546,27 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 				rel = noopRateLimitRelease
 			}
 			entry.mu.Unlock()
+			if limits.MinRequestInterval > 0 || dailyHit {
+				l.signalChanged()
+			}
 			return rel, nil
 		}
 
-		if rpmBlocked {
-			expireIdx := len(entry.timestamps) - maxRPM
-			rpmWait := entry.timestamps[expireIdx].Add(window).Sub(now)
+		if rpmBlocked || intervalBlocked {
+			var timerWait time.Duration
+			if rpmBlocked {
+				expireIdx := len(entry.timestamps) - limits.MaxRPM
+				timerWait = entry.timestamps[expireIdx].Add(window).Sub(now)
+			}
+			if intervalBlocked && intervalWait > timerWait {
+				timerWait = intervalWait
+			}
 			entry.mu.Unlock()
-			if rpmWait <= 0 {
+			if timerWait <= 0 {
 				continue
 			}
 
-			timerCh, stopTimer := l.startTimer(rpmWait)
+			timerCh, stopTimer := l.startTimer(timerWait)
 			if l.onBlock != nil {
 				l.onBlock()
 			}
@@ -463,9 +596,9 @@ func (l *AntigravityRateLimiter) Acquire(ctx context.Context, credScope string, 
 	}
 }
 
-func (l *AntigravityRateLimiter) acquireEntry(credScope, key string) *antigravityRateEntry {
+func (l *AntigravityRateLimiter) acquireEntry(credScope, key string, minInterval time.Duration) *antigravityRateEntry {
 	l.mu.Lock()
-	entry := l.entryLocked(credScope)
+	entry := l.entryLocked(credScope, minInterval)
 	entry.mu.Lock()
 	entry.pending++
 	// The request now counts as pending, so its own reservation is no longer needed.
@@ -477,7 +610,7 @@ func (l *AntigravityRateLimiter) acquireEntry(credScope, key string) *antigravit
 
 // entryLocked returns credScope's entry, creating it when missing.
 // REQUIRES: caller holds l.mu.
-func (l *AntigravityRateLimiter) entryLocked(credScope string) *antigravityRateEntry {
+func (l *AntigravityRateLimiter) entryLocked(credScope string, minInterval time.Duration) *antigravityRateEntry {
 	if l.entries == nil {
 		l.entries = make(map[string]*antigravityRateEntry)
 	}
@@ -488,7 +621,7 @@ func (l *AntigravityRateLimiter) entryLocked(credScope string) *antigravityRateE
 			capacity = antigravityRateLimiterCapacity
 		}
 		if len(l.entries) >= capacity {
-			l.pruneIdleLocked(l.currentTime(), l.rpmWindow())
+			l.pruneIdleLocked(l.currentTime(), l.rpmWindow(), l.dailyWindow(), minInterval)
 		}
 		entry = newAntigravityRateEntry()
 		l.entries[credScope] = entry
@@ -496,12 +629,16 @@ func (l *AntigravityRateLimiter) entryLocked(credScope string) *antigravityRateE
 	return entry
 }
 
-func (l *AntigravityRateLimiter) pruneIdleLocked(now time.Time, window time.Duration) {
+func (l *AntigravityRateLimiter) pruneIdleLocked(now time.Time, window, dayWindow, minInterval time.Duration) {
 	for scope, entry := range l.entries {
 		entry.mu.Lock()
-		entry.pruneTimestampsLocked(now, window)
+		entry.timestamps = pruneWindowLocked(entry.timestamps, now, window)
+		entry.dailyTimestamps = pruneWindowLocked(entry.dailyTimestamps, now, dayWindow)
 		entry.pruneReservationsLocked(now)
-		idle := entry.pending == 0 && entry.inFlight == 0 && len(entry.timestamps) == 0 && len(entry.reservations) == 0
+		intervalActive := minInterval > 0 && !entry.lastAcquired.IsZero() && now.Before(entry.lastAcquired.Add(minInterval))
+		idle := entry.pending == 0 && entry.inFlight == 0 &&
+			len(entry.timestamps) == 0 && len(entry.dailyTimestamps) == 0 &&
+			len(entry.reservations) == 0 && !intervalActive
 		entry.mu.Unlock()
 		if idle {
 			delete(l.entries, scope)
@@ -521,6 +658,13 @@ func (l *AntigravityRateLimiter) rpmWindow() time.Duration {
 		return l.window
 	}
 	return rpmWindow
+}
+
+func (l *AntigravityRateLimiter) dailyWindow() time.Duration {
+	if l.dayWindow > 0 {
+		return l.dayWindow
+	}
+	return dailyWindow
 }
 
 func (l *AntigravityRateLimiter) startTimer(d time.Duration) (<-chan time.Time, func()) {
@@ -557,29 +701,43 @@ func (e *antigravityRateEntry) decrementPending() {
 	e.mu.Unlock()
 }
 
+func (e *antigravityRateEntry) broadcastLocked() {
+	close(e.notify)
+	e.notify = make(chan struct{})
+}
+
 func (e *antigravityRateEntry) releaseSlot() {
 	e.mu.Lock()
 	if e.inFlight > 0 {
 		e.inFlight--
 	}
-	close(e.notify)
-	e.notify = make(chan struct{})
+	e.broadcastLocked()
 	e.mu.Unlock()
 }
 
-// freeSlotsLocked returns how many more requests fit under both caps, counting
-// in-flight, waiting, and reserved requests. At least one cap must be set.
+// freeSlotsLocked returns how many more requests fit under all configured caps,
+// counting in-flight, waiting, and reserved requests. At least one cap must be set.
 // REQUIRES: caller holds e.mu.
-func (e *antigravityRateEntry) freeSlotsLocked(now time.Time, window time.Duration, maxConcurrent, maxRPM int) int {
-	e.pruneTimestampsLocked(now, window)
+func (e *antigravityRateEntry) freeSlotsLocked(now time.Time, window, dayWindow time.Duration, limits AntigravityRateLimits) int {
+	e.timestamps = pruneWindowLocked(e.timestamps, now, window)
+	e.dailyTimestamps = pruneWindowLocked(e.dailyTimestamps, now, dayWindow)
 	e.pruneReservationsLocked(now)
 	claimed := e.pending + len(e.reservations)
 	free := math.MaxInt
-	if maxConcurrent > 0 {
-		free = maxConcurrent - e.inFlight - claimed
+	if limits.MaxConcurrent > 0 {
+		free = min(free, limits.MaxConcurrent-e.inFlight-claimed)
 	}
-	if maxRPM > 0 {
-		free = min(free, maxRPM-len(e.timestamps)-claimed)
+	if limits.MaxRPM > 0 {
+		free = min(free, limits.MaxRPM-len(e.timestamps)-claimed)
+	}
+	if limits.MaxRPD > 0 {
+		free = min(free, limits.MaxRPD-len(e.dailyTimestamps)-claimed)
+	}
+	if limits.MinRequestInterval > 0 {
+		if claimed > 0 || (!e.lastAcquired.IsZero() && now.Before(e.lastAcquired.Add(limits.MinRequestInterval))) {
+			return 0
+		}
+		free = min(free, 1)
 	}
 	return max(free, 0)
 }
@@ -592,22 +750,23 @@ func (e *antigravityRateEntry) pruneReservationsLocked(now time.Time) {
 	}
 }
 
-func (e *antigravityRateEntry) pruneTimestampsLocked(now time.Time, window time.Duration) {
-	if len(e.timestamps) == 0 {
-		return
+func pruneWindowLocked(timestamps []time.Time, now time.Time, window time.Duration) []time.Time {
+	if len(timestamps) == 0 {
+		return timestamps
 	}
 	cutoff := now.Add(-window)
 	keep := 0
-	for keep < len(e.timestamps) && !e.timestamps[keep].After(cutoff) {
+	for keep < len(timestamps) && !timestamps[keep].After(cutoff) {
 		keep++
 	}
 	if keep == 0 {
-		return
+		return timestamps
 	}
-	remaining := len(e.timestamps) - keep
-	copy(e.timestamps, e.timestamps[keep:])
-	e.timestamps = e.timestamps[:remaining]
-	if remaining == 0 && cap(e.timestamps) > 64 {
-		e.timestamps = nil
+	remaining := len(timestamps) - keep
+	copy(timestamps, timestamps[keep:])
+	timestamps = timestamps[:remaining]
+	if remaining == 0 && cap(timestamps) > 64 {
+		return nil
 	}
+	return timestamps
 }

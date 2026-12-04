@@ -568,16 +568,49 @@ func antigravityEndpointName(usedAICode bool) string {
 	return "ccpa"
 }
 
-func (e *AntigravityExecutor) acquireAntigravityRateLimit(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) (func(), error) {
+func (e *AntigravityExecutor) antigravityRateLimits() helps.AntigravityRateLimits {
 	if e == nil || e.cfg == nil {
+		return helps.AntigravityRateLimits{}
+	}
+	minInterval, _ := e.cfg.Antigravity.EffectiveMinRequestInterval()
+	return helps.AntigravityRateLimits{
+		MaxConcurrent:      e.cfg.Antigravity.MaxConcurrentRequests,
+		MaxRPM:             e.cfg.Antigravity.MaxRPM,
+		MaxRPD:             e.cfg.Antigravity.MaxRequestsPerDay,
+		MinRequestInterval: minInterval,
+	}
+}
+
+func wrapAntigravityRateLimitError(err error, allCredentialsExhausted bool) error {
+	if err == nil {
+		return nil
+	}
+	var dailyErr *helps.AntigravityDailyLimitError
+	if !errors.As(err, &dailyErr) || dailyErr == nil {
+		return err
+	}
+	retryAfter := dailyErr.RetryAfter
+	return statusErr{
+		code:                http.StatusTooManyRequests,
+		msg:                 dailyErr.Error(),
+		cause:               dailyErr,
+		retryAfter:          &retryAfter,
+		credentialScoped:    !allCredentialsExhausted,
+		availabilityNeutral: true,
+		localDailyLimit:     true,
+	}
+}
+
+func (e *AntigravityExecutor) acquireAntigravityRateLimit(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) (func(), error) {
+	limits := e.antigravityRateLimits()
+	if !limits.Enabled() {
 		return func() {}, nil
 	}
-	maxConcurrent := e.cfg.Antigravity.MaxConcurrentRequests
-	maxRPM := e.cfg.Antigravity.MaxRPM
-	if maxConcurrent <= 0 && maxRPM <= 0 {
-		return func() {}, nil
+	release, err := helps.AcquireAntigravityRateLimit(helps.WithAntigravityReservation(ctx, capacityReservationKey(opts)), antigravityTransportScope(auth), limits)
+	if err != nil {
+		return nil, wrapAntigravityRateLimitError(err, false)
 	}
-	return helps.AcquireAntigravityRateLimit(helps.WithAntigravityReservation(ctx, capacityReservationKey(opts)), antigravityTransportScope(auth), maxConcurrent, maxRPM)
+	return release, nil
 }
 
 func capacityReservationKey(opts cliproxyexecutor.Options) string {
@@ -585,32 +618,39 @@ func capacityReservationKey(opts cliproxyexecutor.Options) string {
 	return key
 }
 
-// CapacityLimited reports whether antigravity.max-concurrent-requests or max-rpm is set.
+// CapacityLimited reports whether any Antigravity per-credential throttling cap
+// (max-concurrent-requests, max-rpm, max-requests-per-day, or min-request-interval) is set.
 func (e *AntigravityExecutor) CapacityLimited() bool {
-	return e != nil && e.cfg != nil && (e.cfg.Antigravity.MaxConcurrentRequests > 0 || e.cfg.Antigravity.MaxRPM > 0)
+	return e.antigravityRateLimits().Enabled()
 }
 
-// ReserveCapacity reserves one of auth's concurrency and RPM slots under key for
-// a request being routed to it. Unless force is set, it reports false when auth
-// would make the request wait, letting fill-first routing move on to the next credential.
+// ReserveCapacity reserves a slot on auth under key for a request being routed
+// to it. Unless force is set, it reports false when auth would make the request
+// wait or is daily-capped, letting fill-first routing move on to the next credential.
 func (e *AntigravityExecutor) ReserveCapacity(ctx context.Context, auth *cliproxyauth.Auth, key string, force bool) bool {
-	if !e.CapacityLimited() {
+	limits := e.antigravityRateLimits()
+	if !limits.Enabled() {
 		return true
 	}
-	return helps.AntigravityReserve(antigravityTransportScope(auth), key, cliproxyexecutor.CapacityWaitTicket(ctx), e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM, force)
+	return helps.AntigravityReserve(antigravityTransportScope(auth), key, cliproxyexecutor.CapacityWaitTicket(ctx), limits, force)
 }
 
 // WaitCapacity blocks until ReserveCapacity would accept a request, without
-// force, on at least one of auths, or until ctx is done.
+// force, on at least one of auths, or until ctx is done. When every auth has
+// reached max-requests-per-day, it returns HTTP 429 immediately.
 func (e *AntigravityExecutor) WaitCapacity(ctx context.Context, auths []*cliproxyauth.Auth) error {
-	if !e.CapacityLimited() {
+	limits := e.antigravityRateLimits()
+	if !limits.Enabled() {
 		return nil
 	}
 	scopes := make([]string, 0, len(auths))
 	for _, auth := range auths {
 		scopes = append(scopes, antigravityTransportScope(auth))
 	}
-	return helps.AntigravityWaitForCapacity(ctx, cliproxyexecutor.CapacityWaitTicket(ctx), scopes, e.cfg.Antigravity.MaxConcurrentRequests, e.cfg.Antigravity.MaxRPM)
+	return wrapAntigravityRateLimitError(
+		helps.AntigravityWaitForCapacity(ctx, cliproxyexecutor.CapacityWaitTicket(ctx), scopes, limits),
+		true,
+	)
 }
 
 func withAntigravityLatencyTrace(ctx context.Context, req *http.Request) *http.Request {

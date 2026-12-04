@@ -1284,7 +1284,7 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 		}
 		// Every candidate is busy: the manager waits for whichever frees a
 		// slot first, then selects again from fresh state.
-		return nil, &capacityBusyError{wait: func(ctx context.Context) error {
+		return nil, &capacityBusyError{wait: func(ctx context.Context) ([]*Auth, error) {
 			return capacity.wait(ctx, available)
 		}}
 	}
